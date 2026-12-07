@@ -30,12 +30,23 @@ namespace Manimal.LoadAmmoAnim
 
         public static ManualLogSource LogSource;
         public static ConfigEntry<bool> UseRealModels;
+        public static ConfigEntry<bool> TraceHandoff;
+        public static ConfigEntry<UnlistedMagRule> UnlistedMags;
 
         private void Awake()
         {
             LogSource = Logger;
             UseRealModels = Config.Bind("General", "Use real magazine and round models", true,
                 "Show the magazine being loaded and its rounds with the game's own models. Off: the mesh baked into the bundle.");
+            UnlistedMags = Config.Bind("General", "Magazines without their own animations", UnlistedMagRule.SameWeaponOrAmmo,
+                "What a magazine plays when the mod has no animations made for it (other mods' magazines, mostly). " +
+                "SameWeapon: those of a magazine that fits the same weapon, nearest in capacity. " +
+                "SameWeaponOrAmmo: failing that, those of a magazine for the same ammo that holds about as many. " +
+                "StanagSet: always the AR-15 ones.");
+            UnlistedMags.SettingChanged += (_, __) => MagAnimLookup.ForgetGuesses();
+            // dev aid, on for now — turn off before a release build
+            TraceHandoff = Config.Bind("Debug", "Log each round hand-off", true,
+                "One log line per loaded round: how far the round in the hand was from the slot round that replaces it.");
             LogSource.LogInfo("LoadAmmoAnim loaded!");
 
             // LoadMagazineProcess hooks — detect mag-loading sessions + extend the first-bullet

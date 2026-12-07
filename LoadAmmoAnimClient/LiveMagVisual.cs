@@ -22,6 +22,8 @@ namespace Manimal.LoadAmmoAnim
         // where the cartridge seats in the magazine the clips were made with, magazine bone space
         public Vector3 SeatPos;
         public Quaternion SeatRot;
+        // how the clip has the round in the hand turned on the frame it seats
+        public Quaternion AnimSeatRot = Quaternion.identity;
         // how far the baked top round travels when its pushed down a slot
         public float ShiftTravel;
 
@@ -50,6 +52,7 @@ namespace Manimal.LoadAmmoAnim
         private static readonly string[] BakedRounds = { "bullet1_MESH", "bullet2_MESH", "bullet3_MESH" };
 
         private MagAnimFamily _family;
+        private Player _player;
         private Magazine _mag;
         private Ammo _sourceAmmo;
         private Animator _animator;
@@ -61,6 +64,10 @@ namespace Manimal.LoadAmmoAnim
         private bool _steer;
         private Vector3 _steerPos;
         private Quaternion _steerRot;
+        private Quaternion _roll = Quaternion.identity;
+        private Vector3 _lastLoosePos;
+        private Quaternion _lastLooseRot = Quaternion.identity;
+        private float _phi;
 
         private GameObject _magObject;
         private GameObject _looseRound;
@@ -69,8 +76,12 @@ namespace Manimal.LoadAmmoAnim
 
         // slots top first, with the pose each one was authored at
         private AmmoActivenessData[] _slots;
+        // slot rest poses in the magazine root's space — on some drums the slots hang off a separate part,
+        // so their own local poses are not in one space
         private Vector3[] _slotPos;
         private Quaternion[] _slotRot;
+        private Vector3[] _slotLocalPos;
+        private Quaternion[] _slotLocalRot;
 
         private readonly List<Renderer> _hiddenBaked = new List<Renderer>();
         private readonly List<GameObject> _extraSlots = new List<GameObject>();
@@ -81,6 +92,7 @@ namespace Manimal.LoadAmmoAnim
         private int _seats;
         private int _shown = -1;
         private bool _seatedThisLoop;
+        private bool _enteredLoop;
         private bool _looseWasVisible;
         private int _lastState;
         private float _lastTime;
@@ -113,6 +125,7 @@ namespace Manimal.LoadAmmoAnim
             try
             {
                 live._family = family;
+                live._player = player;
                 live._mag = mag;
                 live._sourceAmmo = sourceAmmo;
                 live._animator = animator;
@@ -167,10 +180,15 @@ namespace Manimal.LoadAmmoAnim
                 ApplySwap(prefabRoot);
                 _slotPos = new Vector3[_slots.Length];
                 _slotRot = new Quaternion[_slots.Length];
+                _slotLocalPos = new Vector3[_slots.Length];
+                _slotLocalRot = new Quaternion[_slots.Length];
                 for (int i = 0; i < _slots.Length; i++)
                 {
-                    _slotPos[i] = _slots[i].Transform.localPosition;
-                    _slotRot[i] = _slots[i].Transform.localRotation;
+                    var slotT = _slots[i].Transform;
+                    _slotLocalPos[i] = slotT.localPosition;
+                    _slotLocalRot[i] = slotT.localRotation;
+                    _slotPos[i] = mt.InverseTransformPoint(slotT.position);
+                    _slotRot[i] = Quaternion.Inverse(mt.rotation) * slotT.rotation;
                 }
 
                 // top slots differ between magazines of one family, some even sit on the other side of
@@ -206,6 +224,13 @@ namespace Manimal.LoadAmmoAnim
                     _steerPos = seatPos - _family.SeatPos;
                     _steerRot = seatRot * Quaternion.Inverse(_family.SeatRot);
                 }
+                // the clip lands the round along the slot but rolled about its own length, so a label
+                // jumps when the slot's round takes over. a round has no up: give it the slot's roll for
+                // the whole clip, and leave only what little tilt remains to the steer
+                var local = Quaternion.Inverse(_family.AnimSeatRot) * seatRot;
+                float n = Mathf.Sqrt(local.z * local.z + local.w * local.w);
+                _roll = n > 1e-4f ? new Quaternion(0f, 0f, local.z / n, local.w / n) : Quaternion.identity;
+                _steerRot = seatRot * Quaternion.Inverse(_family.AnimSeatRot * _roll);
                 _steer = _steerPos.magnitude > 0.0003f || Quaternion.Angle(Quaternion.identity, _steerRot) > 0.5f;
             }
             else
@@ -258,6 +283,7 @@ namespace Manimal.LoadAmmoAnim
                 // the clip hides the round in the fingers on the frame it is home
                 _seats++;
                 _seatedThisLoop = true;
+                if (Plugin.TraceHandoff.Value) LogHandoff(t);
             }
             _looseWasVisible = looseVisible;
             AtLoopStart = !inLoop || (!_seatedThisLoop && t < 0.1f);
@@ -270,7 +296,10 @@ namespace Manimal.LoadAmmoAnim
                 _seats = real - _baseCount;
                 anim = real;
             }
-            int want = Mathf.Clamp(inLoop ? anim : real, 0, _mag.MaxCount);
+            if (inLoop) _enteredLoop = true;
+            // the game counts the first round in while the hands are still coming up: until the first loop
+            // the magazine shows what it held when it was drawn
+            int want = Mathf.Clamp(inLoop ? anim : (_enteredLoop ? real : _baseCount), 0, _mag.MaxCount);
             if (want != _shown) Refill(want);
 
             if (_looseRound)
@@ -281,15 +310,40 @@ namespace Manimal.LoadAmmoAnim
                 if (show) PoseLooseRound();
             }
 
-            if (inLoop && !_seatedThisLoop && t < 0.15f)
+            // the baked top round is at rest outside the loop and while the round in the hand is hidden.
+            // early in a loop it may already be on the move: the next round can be at the lips by then
+            if (!inLoop || !looseVisible || (!_haveBullet1Rest && t < 0.15f))
             {
                 _bullet1Rest = _bullet1Bone.localPosition;
                 _haveBullet1Rest = true;
             }
             float phi = 0f;
-            if (inLoop && !_seatedThisLoop && _haveBullet1Rest)
+            // nothing between the hand-off and the next round showing up: the frame the round is hidden on
+            // is blended with the one before, and would dip the stack for a frame
+            if (inLoop && looseVisible && _haveBullet1Rest)
                 phi = Mathf.Clamp((_bullet1Bone.localPosition - _bullet1Rest).magnitude / _family.ShiftTravel, 0f, 3f);
+            _phi = phi;
             ShiftSlots(phi);
+        }
+
+        // how far the round in the hand was from the slot round that takes over from it, in the slot round's
+        // own frame (z along the round). read from the log after a test: its the only place both are known
+        private void LogHandoff(float t)
+        {
+            if (_slots == null || _slots.Length == 0 || !_looseRound) return;
+            var root = _magObject.transform;
+            var slotPos = _magBone.InverseTransformPoint(root.TransformPoint(_slotPos[0]));
+            var slotRot = Quaternion.Inverse(_magBone.rotation) * root.rotation * _slotRot[0] * Quaternion.Euler(90f, 0f, 0f);
+            var d = Quaternion.Inverse(slotRot) * (_lastLoosePos - slotPos) * 1000f;
+            var dr = Quaternion.Inverse(slotRot) * _lastLooseRot;
+            float roll = 2f * Mathf.Atan2(dr.z, dr.w) * Mathf.Rad2Deg;
+            if (roll > 180f) roll -= 360f;
+            if (roll < -180f) roll += 360f;
+            Plugin.LogSource?.LogInfo(
+                $"[LoadAmmoAnim] handoff {_family.Key} mag={_mag.TemplateId} t={t:F2} shown={_shown} real={_mag.Count} " +
+                $"off mm x={d.x:F1} y={d.y:F1} z={d.z:F1} | turned {Quaternion.Angle(slotRot, _lastLooseRot):F1} deg (roll {roll:F1}) | " +
+                $"stack {_phi:F2} | steer {_steerPos.magnitude * 1000f:F1} mm {(_steer ? "on" : "off")} | " +
+                $"arms scale {(_player ? _player.RibcageScaleCurrent : 1f):F2}");
         }
 
         // some magazines have dummy rounds modelled into the mesh right where the real ones go (c-mag: seven,
@@ -343,8 +397,12 @@ namespace Manimal.LoadAmmoAnim
         // puts the cartridge where the clip has the round bone, bent toward this magazine's top slot on the way in
         private void PoseLooseRound()
         {
-            var rot = Quaternion.Inverse(_magBone.rotation) * _bullet3Bone.rotation * MagAnimFamily.AmmoRot;
-            var pos = _magBone.InverseTransformPoint(_bullet3Bone.position + _bullet3Bone.rotation * MagAnimFamily.AmmoPos);
+            var rot = Quaternion.Inverse(_magBone.rotation) * _bullet3Bone.rotation * MagAnimFamily.AmmoRot * _roll;
+            // via the parent, not a world-space offset: the game squashes first person arms along the view
+            // for fov (to 0.65), and a world offset misses that by a centimetre. the bone's own scale is the hide switch
+            var held = _bullet3Bone.localPosition + _bullet3Bone.localRotation * MagAnimFamily.AmmoPos;
+            var parent = _bullet3Bone.parent;
+            var pos = _magBone.InverseTransformPoint(parent ? parent.TransformPoint(held) : held);
             if (_steer)
             {
                 float w = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(SteerNear, SteerFar, (pos - _family.SeatPos).magnitude));
@@ -355,6 +413,8 @@ namespace Manimal.LoadAmmoAnim
             var lt = _looseRound.transform;
             lt.localPosition = pos;
             lt.localRotation = rot;
+            _lastLoosePos = pos;
+            _lastLooseRot = rot;
         }
 
         // the stack moving down a slot as the new round is pressed in, read off the baked top round
@@ -365,13 +425,14 @@ namespace Manimal.LoadAmmoAnim
             // drum towers get the round pressed a full pitch past its seat, so a shift can pass one slot
             int whole = Mathf.FloorToInt(phi);
             float part = phi - whole;
+            var root = _magObject.transform;
             for (int i = 0; i < _slots.Length; i++)
             {
                 SlotPose(i + whole, out var fromPos, out var fromRot);
                 SlotPose(i + whole + 1, out var toPos, out var toRot);
                 var st = _slots[i].Transform;
-                st.localPosition = Vector3.LerpUnclamped(fromPos, toPos, part);
-                st.localRotation = Quaternion.SlerpUnclamped(fromRot, toRot, part);
+                st.position = root.TransformPoint(Vector3.LerpUnclamped(fromPos, toPos, part));
+                st.rotation = root.rotation * Quaternion.SlerpUnclamped(fromRot, toRot, part);
             }
         }
 
@@ -438,8 +499,8 @@ namespace Manimal.LoadAmmoAnim
                     {
                         var st = _slots[i].Transform;
                         if (!st) continue;
-                        st.localPosition = _slotPos[i];
-                        st.localRotation = _slotRot[i];
+                        st.localPosition = _slotLocalPos[i];
+                        st.localRotation = _slotLocalRot[i];
                     }
                 }
                 if (_magController) _magController.enabled = true;

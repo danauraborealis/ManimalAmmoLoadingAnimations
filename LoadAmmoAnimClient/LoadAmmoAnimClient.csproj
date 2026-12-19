@@ -5,7 +5,6 @@
     <RootNamespace>Manimal.LoadAmmoAnim</RootNamespace>
     <AssemblyName>LoadAmmoAnimClient</AssemblyName>
     <Nullable>disable</Nullable>
-    <Authors>Manimal</Authors>
     <AssemblyVersion>$(ModVersion).0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Configurations>Debug;Release</Configurations>
@@ -17,9 +16,14 @@
 
   <ItemGroup>
     <PackageReference Include="WTT-ClientCommonLib" Version="3.0.6" />
+    <EmbeddedResource Include="Motion\ExtendedClips.bundle" LogicalName="Manimal.LoadAmmoAnim.ExtendedClips" />
   </ItemGroup>
 
   <ItemGroup>
+    <Reference Include="ZLinq">
+      <HintPath>$(SptRoot)\BepInEx\plugins\UnityToolkit\ZLinq.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="0Harmony">
       <HintPath>$(SptRoot)\BepInEx\core\0Harmony.dll</HintPath>
     </Reference>
@@ -89,6 +93,7 @@
       <_BuildInfoLines Include="    {" />
       <_BuildInfoLines Include="        public const string Version = %22$(ModVersion)%22%3B" />
       <_BuildInfoLines Include="        public const string ModGuid = %22$(ModGuid)%22%3B" />
+      <_BuildInfoLines Include="        public const string ClientName = %22$(ModClientName)%22%3B" />
       <_BuildInfoLines Include="        public const string BundleItemParentId = %22$(ModBundleItemParentId)%22%3B" />
       <_BuildInfoLines Include="    }" />
       <_BuildInfoLines Include="}" />

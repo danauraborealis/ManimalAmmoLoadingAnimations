@@ -20,7 +20,12 @@ namespace Manimal.LoadAmmoAnim.CustomEFTData
 
         // which family's copy of the states to play. set before the draw, and again when a chained
         // magazine belongs to another family.
-        internal MagAnimFamily Family = MagAnimFamily.Stanag556;
+        internal MagAnimFamily Family { get; private set; } = MagAnimFamily.Stanag556;
+
+        internal void SelectMagazine(string templateId)
+        {
+            Family = ExtendedClips.Select(BundleAnimator, templateId) ?? MagAnimLookup.GetFamily(templateId);
+        }
 
         private string PutAwayState => PutAwayStateName + Family.StateSuffix;
         private string DrawState => DrawStateName + Family.StateSuffix;
@@ -36,7 +41,7 @@ namespace Manimal.LoadAmmoAnim.CustomEFTData
                 if (BundleAnimator == null) return;
 
                 var session = Patches.LoadAmmoAnimState.TryGet(player);
-                Family = MagAnimLookup.GetFamily(session?.CurrentMagTemplateId);
+                SelectMagazine(session?.AnimationTemplateId);
 
                 // pool-reuse reset. between sessions the bundle gameobject is just
                 // deactivated, not destroyed, so the animator wakes up in whatever

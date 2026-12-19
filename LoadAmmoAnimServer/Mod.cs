@@ -8,8 +8,8 @@ namespace LoadAmmoAnimMod;
 public record ModMetadata : IModMetadata
 {
     public string ModGuid { get; init; } = BuildInfo.ModGuid;
-    public string Name { get; init; } = "LoadAmmoAnim";
-    public string Author { get; init; } = "Manimal";
+    public string Name { get; init; } = BuildInfo.DisplayName;
+    public string Author { get; init; } = BuildInfo.Author;
     public List<string>?Contributors { get; init; }
     public SemanticVersioning.Version Version { get; init; } = new(BuildInfo.Version);
     public SemanticVersioning.Range SptVersion { get; init; } = new(BuildInfo.SptVersion);
@@ -18,7 +18,7 @@ public record ModMetadata : IModMetadata
     {
         ["com.wtt.commonlib"] = new("~3.0.6")
     };
-    public string? Url { get; init; } = "";
+    public string? Url { get; init; } = BuildInfo.RepositoryUrl;
     public bool HasPrepatcher { get; init; } = false;
     public string License { get; init; } = "MIT";
 }

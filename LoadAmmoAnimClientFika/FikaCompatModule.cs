@@ -73,11 +73,11 @@ namespace Manimal.LoadAmmoAnim.Fika
         // rounds per tick, and _baseLoadSpeed is the seconds per tick.
         private static void FastLoadPrefix(
             InventoryController ____inventoryController, Magazine ____magazine,
-            Ammo ____sourceAmmo, float ____baseLoadSpeed) =>
-            LoadAmmoAnimState.BeginLoad(____inventoryController, ____magazine, ____sourceAmmo, ____baseLoadSpeed);
+            Ammo ____sourceAmmo, float ____baseLoadSpeed, out Player __state) =>
+            __state = LoadAmmoAnimState.BeginLoad(____inventoryController, ____magazine, ____sourceAmmo, ____baseLoadSpeed);
 
-        private static void FastLoadPostfix(InventoryController ____inventoryController, Task<IResult> __result) =>
-            LoadAmmoAnimState.TrackLoadEnd(____inventoryController, __result);
+        private static void FastLoadPostfix(Player __state, Task<IResult> __result) =>
+            LoadAmmoAnimState.TrackLoadEnd(__state, __result);
 
         // ---- send side ----
 

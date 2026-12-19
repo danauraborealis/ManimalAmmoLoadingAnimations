@@ -93,6 +93,7 @@ namespace Manimal.LoadAmmoAnim
         private int _shown = -1;
         private bool _seatedThisLoop;
         private bool _enteredLoop;
+        private bool _loggedClip;
         private bool _looseWasVisible;
         private int _lastState;
         private float _lastTime;
@@ -331,6 +332,18 @@ namespace Manimal.LoadAmmoAnim
         private void LogHandoff(float t)
         {
             if (_slots == null || _slots.Length == 0 || !_looseRound) return;
+            // The state name belongs to the donor controller. Check Unity's actual
+            // clip once per magazine so an override failure is visible in the log.
+            if (!_loggedClip)
+            {
+                var playing = _animator.GetCurrentAnimatorClipInfo(LoadAmmoBundleController.HandsLayer);
+                if (playing.Length == 1 && playing[0].clip)
+                {
+                    _loggedClip = true;
+                    Plugin.LogSource?.LogInfo(
+                        $"[LoadAmmoAnim] mag={_mag.TemplateId} family={_family.Key} playing={playing[0].clip.name}");
+                }
+            }
             var root = _magObject.transform;
             var slotPos = _magBone.InverseTransformPoint(root.TransformPoint(_slotPos[0]));
             var slotRot = Quaternion.Inverse(_magBone.rotation) * root.rotation * _slotRot[0] * Quaternion.Euler(90f, 0f, 0f);

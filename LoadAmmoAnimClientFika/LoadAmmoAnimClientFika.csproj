@@ -5,7 +5,6 @@
     <RootNamespace>Manimal.LoadAmmoAnim.Fika</RootNamespace>
     <AssemblyName>LoadAmmoAnimClientFika</AssemblyName>
     <Nullable>disable</Nullable>
-    <Authors>Manimal</Authors>
     <AssemblyVersion>$(ModVersion).0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Configurations>Debug;Release</Configurations>

@@ -65,6 +65,8 @@ namespace Manimal.LoadAmmoAnim.Patches
         // template id of the mag we are loading. captured in LoadMagazineProcess.Start, so
         // ApplyMeshSelection knows which mesh to switch on.
         public string CurrentMagTemplateId;
+        // Keep the chosen animation stable for the draw, loop and put-away, including chained loads.
+        public string AnimationTemplateId;
 
         // the live mag item. AnimLoop checks this every frame to know when its full
         // and we should stop.
@@ -140,26 +142,30 @@ namespace Manimal.LoadAmmoAnim.Patches
                 if (player == null) _sessions.Remove(player);
         }
 
-        public static void BeginLoad(
+        // Pass the owner of an animated load through Harmony's per-call state.
+        // A skipped load must never decrement another load's count on completion.
+        public static Player BeginLoad(
             InventoryController owner, Magazine mag, Ammo sourceAmmo, float secondsPerRound)
         {
             var player = LocalOwner(owner);
-            if (player == null) return;
+            if (player == null || !MagAnimLookup.TryResolve(mag?.Template as MagazineTemplate, out var donor)) return null;
             var session = Get(player);
 
             if (secondsPerRound > 0f) session.LoadOneAmmoSpeed = secondsPerRound;
-            session.CurrentMagTemplateId = mag?.TemplateId;
+            session.CurrentMagTemplateId = mag.TemplateId;
+            session.AnimationTemplateId = donor;
             session.CurrentMag = mag;
             session.CurrentAmmo = sourceAmmo;
 
             OnLoadingStarted(player);
+            return player;
         }
 
-        public static void TrackLoadEnd(InventoryController owner, Task<IResult> process)
+        public static void TrackLoadEnd(Player player, Task<IResult> process)
         {
-            var player = LocalOwner(owner);
             if (player == null) return;
-            process?.ContinueWith(_ => OnLoadingEnded(player));
+            if (process == null) OnLoadingEnded(player);
+            else process.ContinueWith(_ => OnLoadingEnded(player));
         }
 
         private static Player LocalOwner(InventoryController owner)
@@ -353,6 +359,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         public static IEnumerator WarmBundleAsync()
         {
             _bundleWarmed = false;
+            ExtendedClips.Warm();
 
             string bundlePath = null;
             try
@@ -393,11 +400,11 @@ namespace Manimal.LoadAmmoAnim.Patches
             var session = LoadAmmoAnimState.TryGet(player);
             if (session == null) return;
 
-            string targetMesh = MagAnimLookup.GetMeshName(session.CurrentMagTemplateId);
+            string targetMesh = MagAnimLookup.GetMeshName(session.AnimationTemplateId);
 
             // a chained magazine can belong to another family: the draw that follows has to be its own
             if (session.ActiveController != null)
-                session.ActiveController.Family = MagAnimLookup.GetFamily(session.CurrentMagTemplateId);
+                session.ActiveController.SelectMagazine(session.AnimationTemplateId);
 
             var prefabRoot = session.ActiveController?.ControllerGameObject;
             if (prefabRoot == null)
@@ -520,13 +527,14 @@ namespace Manimal.LoadAmmoAnim.Patches
         // LoadMagazineProcess to drive the count naturally.
         internal static void StartBundleAnim(Player player, string magTemplateId, float loadOneAmmoSpeed)
         {
-            if (player == null) return;
+            if (player == null || !MagAnimLookup.TryResolveRemote(magTemplateId, out var donor)) return;
             var session = LoadAmmoAnimState.Get(player);
             // already running for this player (eg. duplicate packet) — ignore.
             if (session.IsOurAnimation) return;
 
             session.LoadOneAmmoSpeed = loadOneAmmoSpeed > 0f ? loadOneAmmoSpeed : 1f;
             session.CurrentMagTemplateId = magTemplateId;
+            session.AnimationTemplateId = donor;
             session.CurrentMag = null;          // observed: we dont have the source's mag item
             session.LoadingCount = 1;           // synthetic, kept up by Stop packet
             session.DrawPhasePending = false;   // LoadMagazineDrawDelayPatch is local-only
@@ -540,7 +548,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         internal static void StopBundleAnim(Player player, bool playPutAway)
         {
             var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null) return;
+            if (session == null || (!session.IsLoading && !session.IsOurAnimation)) return;
 
             var controller = session.ActiveController;
             session.LoadingCount = 0;
@@ -559,7 +567,14 @@ namespace Manimal.LoadAmmoAnim.Patches
         {
             var session = LoadAmmoAnimState.TryGet(player);
             if (session == null || !session.IsOurAnimation) return;
+            if (!MagAnimLookup.TryResolveRemote(newMagTemplateId, out var donor))
+            {
+                // Older clients may chain a belt onto a visible magazine.
+                StopBundleAnim(player, true);
+                return;
+            }
             session.CurrentMagTemplateId = newMagTemplateId;
+            session.AnimationTemplateId = donor;
             var controller = session.ActiveController;
             if (controller != null && player != null)
                 player.StartCoroutine(SwapMagMeshCoroutine(player, controller));
@@ -699,17 +714,16 @@ namespace Manimal.LoadAmmoAnim.Patches
                 nameof(Player.PlayerInventoryController.LoadMagazineProcess.Start));
 
         [PatchPrefix]
-        private static void Prefix(Player.PlayerInventoryController.LoadMagazineProcess __instance) =>
-            LoadAmmoAnimState.BeginLoad(
+        private static void Prefix(Player.PlayerInventoryController.LoadMagazineProcess __instance, out Player __state) =>
+            __state = LoadAmmoAnimState.BeginLoad(
                 __instance._inventoryController, __instance._magazine,
                 __instance._sourceAmmo, __instance._loadOneAmmoSpeed);
 
         // Start returns a Task that resolves when the session ends. hook the
         // continuation so LoadingCount decrements no matter how it ends.
         [PatchPostfix]
-        private static void Postfix(
-            Player.PlayerInventoryController.LoadMagazineProcess __instance, Task<IResult> __result) =>
-            LoadAmmoAnimState.TrackLoadEnd(__instance._inventoryController, __result);
+        private static void Postfix(Player __state, Task<IResult> __result) =>
+            LoadAmmoAnimState.TrackLoadEnd(__state, __result);
     }
 
     // method_5 on LoadMagazineProcess is the per-bullet wait. on the first bullet of a
@@ -726,7 +740,7 @@ namespace Manimal.LoadAmmoAnim.Patches
             var player = Singleton<GameWorld>.Instance?.MainPlayer;
             if (player == null || player.InventoryController != __instance._inventoryController) return true;
             var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null) return true;
+            if (session == null || !session.IsLoading || session.CurrentMag != __instance._magazine) return true;
 
             // elite mag drills shrinks _cooldown after every round, and this call's wait
             // is built from the current value — keep the anim in step with it.
@@ -752,6 +766,16 @@ namespace Manimal.LoadAmmoAnim.Patches
             __result = Task.Delay(drawMs + normalMs);
             return false;
         }
+    }
+
+    // EFT has finished preparing the item factory and notifying application-loaded listeners.
+    internal sealed class MagazineCacheWarmPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            typeof(TarkovApplication).GetMethod(nameof(TarkovApplication.OnApplicationLoaded));
+
+        [PatchPostfix]
+        public static void Postfix() => MagAnimLookup.EnsureMatcher();
     }
 
     // preload the bundle as soon as the raid starts so the first reload in-raid

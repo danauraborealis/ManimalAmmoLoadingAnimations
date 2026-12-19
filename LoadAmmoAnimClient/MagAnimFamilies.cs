@@ -667,7 +667,7 @@ namespace Manimal.LoadAmmoAnim
             ShiftTravel = 0.00949f,
         };
 
-        // magazine template id -> its set. anything not listed plays the stanag one.
+        // Base controller clips. Extended clips and unlisted magazines are resolved separately.
         public static readonly Dictionary<string, MagAnimFamily> ByTemplate = new Dictionary<string, MagAnimFamily>
         {
             ["55d480c04bdc2d1d4e8b456a"] = Ak545, // 6l23

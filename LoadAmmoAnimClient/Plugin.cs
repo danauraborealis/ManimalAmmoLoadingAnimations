@@ -14,7 +14,8 @@ using System.Reflection;
 
 namespace Manimal.LoadAmmoAnim
 {
-    [BepInPlugin(BuildInfo.ModGuid, "Manimal-LoadAmmoAnim", BuildInfo.Version)]
+    [BepInPlugin(BuildInfo.ModGuid, BuildInfo.ClientName, BuildInfo.Version)]
+    [BepInDependency("com.arys.unitytoolkit")]
     [BepInDependency("com.wtt.commonlib", "3.0.6")]
     // soft-dep on CLA so we load AFTER it. our plugin's GUID sorts alphabetically
     // before CLA's, which means without this hint BepInEx loads us first — and our
@@ -44,10 +45,10 @@ namespace Manimal.LoadAmmoAnim
                 "Show the magazine being loaded and its rounds with the game's own models. Off: the mesh baked into the bundle.");
             UnlistedMags = Config.Bind("General", "Magazines without their own animations", UnlistedMagRule.SameWeaponOrAmmo,
                 "What a magazine plays when the mod has no animations made for it (other mods' magazines, mostly). " +
-                "SameWeapon: those of a magazine that fits the same weapon, nearest in capacity. " +
-                "SameWeaponOrAmmo: failing that, those of a magazine for the same ammo that holds about as many. " +
-                "StanagSet: always the AR-15 ones.");
-            UnlistedMags.SettingChanged += (_, __) => MagAnimLookup.ForgetGuesses();
+                "SameWeapon requires a shared weapon and a similar capacity. " +
+                "SameWeaponOrAmmo also considers similar magazines of the same caliber, preferring the same weapon class. " +
+                "Both skip unmatched magazines. StanagSet forces AR-15 animations for unlisted detachable magazines. " +
+                "Belt feeds are always skipped.");
             // dev aid, on for now — turn off before a release build
             TraceHandoff = Config.Bind("Debug", "Log each round hand-off", true,
                 "One log line per loaded round: how far the round in the hand was from the slot round that replaces it.");
@@ -65,6 +66,7 @@ namespace Manimal.LoadAmmoAnim
             // delay to fit the bundle's draw clip. driver-side, unrelated to controller dispatch.
             new LoadAmmoAnimDetectPatch().Enable();
             new LoadMagazineDrawDelayPatch().Enable();
+            new MagazineCacheWarmPatch().Enable();
             new RaidStartBundleWarmPatch().Enable();
 
             // dispatch patches. route LoadAmmoBundleItem through LoadAmmoBundleController

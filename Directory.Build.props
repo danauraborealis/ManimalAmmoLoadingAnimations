@@ -8,6 +8,11 @@
     <ModVersion>3.0.0</ModVersion>
     <ModSptVersion>~4.1.5</ModSptVersion>
     <ModGuid>com.manimal.loadammoanim</ModGuid>
+    <ModAuthor>Manimal</ModAuthor>
+    <ModDisplayName>LoadAmmoAnim</ModDisplayName>
+    <ModClientName>$(ModAuthor)-$(ModDisplayName)</ModClientName>
+    <RepositoryUrl>https://github.com/danauraborealis/ManimalAmmoLoadingAnimations</RepositoryUrl>
+    <Authors>$(ModAuthor)</Authors>
     <!-- custom item parent id. matches [CustomParent] on LoadAmmoBundleItem and the
          "parentId" field in hidden_anim_STANAGS.jsonc. random 24-hex, distinct from
          every other mod's parent id so theres no collision. -->

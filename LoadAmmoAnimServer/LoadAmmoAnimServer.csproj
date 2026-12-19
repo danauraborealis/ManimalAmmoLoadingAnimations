@@ -8,9 +8,8 @@
     <RootNamespace>LoadAmmoAnimMod</RootNamespace>
     <AssemblyName>LoadAmmoAnimServer</AssemblyName>
     <Version>$(ModVersion)</Version>
-    <Authors>Manimal</Authors>
-    <Company>Manimal</Company>
-    <Product>LoadAmmoAnim</Product>
+    <Company>$(ModAuthor)</Company>
+    <Product>$(ModDisplayName)</Product>
     <Description>Server-side mod that registers the hidden animation IFAK item for LoadAmmoAnim</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
@@ -55,6 +54,9 @@
       <_BuildInfoLines Include="    {" />
       <_BuildInfoLines Include="        public const string Version = %22$(ModVersion)%22%3B" />
       <_BuildInfoLines Include="        public const string ModGuid = %22$(ModGuid)%22%3B" />
+      <_BuildInfoLines Include="        public const string DisplayName = %22$(ModDisplayName)%22%3B" />
+      <_BuildInfoLines Include="        public const string Author = %22$(ModAuthor)%22%3B" />
+      <_BuildInfoLines Include="        public const string RepositoryUrl = %22$(RepositoryUrl)%22%3B" />
       <_BuildInfoLines Include="        public const string SptVersion = %22$(ModSptVersion)%22%3B" />
       <_BuildInfoLines Include="    }" />
       <_BuildInfoLines Include="}" />

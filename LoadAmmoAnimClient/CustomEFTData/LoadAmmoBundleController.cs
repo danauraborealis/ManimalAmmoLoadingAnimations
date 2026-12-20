@@ -53,6 +53,9 @@ namespace Manimal.LoadAmmoAnim.CustomEFTData
             }
             catch (Exception ex)
             {
+                // Signal a failed setup even if binding failed after finding the animator.
+                // The driver can then release this controller and restore the weapon.
+                BundleAnimator = null;
                 Plugin.LogSource?.LogError(
                     $"[LoadAmmoAnim] LoadAmmoBundleController.InitializeController threw: {ex.GetType().Name}: {ex.Message}");
             }

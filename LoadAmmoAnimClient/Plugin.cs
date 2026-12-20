@@ -83,6 +83,9 @@ namespace Manimal.LoadAmmoAnim
             // for those frames.
             new ProcessEffectorsNullGuardPatch().Enable();
             new VisualPassNullGuardPatch().Enable();
+            new FovCoroutineNullGuardPatch().Enable();
+            new FovApplyNullGuardPatch().Enable();
+            new FovResetNullGuardPatch().Enable();
 
             if (ContinuousLoadAmmoCompat.IsInstalled)
                 ContinuousLoadAmmoCompat.EnablePatches();

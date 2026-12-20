@@ -14,7 +14,9 @@ using Manimal.LoadAmmoAnim;
 using Manimal.LoadAmmoAnim.Fika.Packets;
 using Manimal.LoadAmmoAnim.Patches;
 using System;
+using System.Reflection;
 using System.Threading.Tasks;
+using SPT.Reflection.Patching;
 
 namespace Manimal.LoadAmmoAnim.Fika
 {
@@ -40,10 +42,7 @@ namespace Manimal.LoadAmmoAnim.Fika
 
             try
             {
-                new Harmony(BuildInfo.ModGuid + ".fika").Patch(
-                    AccessTools.Method(AccessTools.Inner(typeof(BaseInventoryController), "CustomAmmoLoader"), "Start"),
-                    prefix: new HarmonyMethod(typeof(FikaCompatModule), nameof(FastLoadPrefix)),
-                    postfix: new HarmonyMethod(typeof(FikaCompatModule), nameof(FastLoadPostfix)));
+                new FikaFastLoadPatch().Enable();
             }
             catch (Exception ex)
             {
@@ -78,6 +77,26 @@ namespace Manimal.LoadAmmoAnim.Fika
 
         private static void FastLoadPostfix(Player __state, Task<IResult> __result) =>
             LoadAmmoAnimState.TrackLoadEnd(__state, __result);
+
+        private sealed class FikaFastLoadPatch : ModulePatch
+        {
+            protected override MethodBase GetTargetMethod() =>
+                AccessTools.Method(
+                    AccessTools.Inner(typeof(BaseInventoryController), "CustomAmmoLoader"),
+                    "Start");
+
+            [PatchPrefix]
+            private static void Prefix(
+                InventoryController ____inventoryController, Magazine ____magazine,
+                Ammo ____sourceAmmo, float ____baseLoadSpeed, out Player __state) =>
+                FastLoadPrefix(
+                    ____inventoryController, ____magazine, ____sourceAmmo,
+                    ____baseLoadSpeed, out __state);
+
+            [PatchPostfix]
+            private static void Postfix(Player __state, Task<IResult> __result) =>
+                FastLoadPostfix(__state, __result);
+        }
 
         // ---- send side ----
 

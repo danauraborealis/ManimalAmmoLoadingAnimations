@@ -8,6 +8,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
@@ -41,6 +42,37 @@ namespace Manimal.LoadAmmoAnim.Patches
         }
     }
 
+    // Keep task completion independent of Unity objects. A late completion after a
+    // full magazine belongs to the previous batch, even if a new load has begun.
+    internal sealed class LoadBatch
+    {
+        private int _count;
+        public bool IsLoading => Volatile.Read(ref _count) > 0;
+        public bool Begin() => Interlocked.Increment(ref _count) == 1;
+        public void End()
+        {
+            int count;
+            do
+            {
+                count = Volatile.Read(ref _count);
+                if (count == 0) return;
+            } while (Interlocked.CompareExchange(ref _count, count - 1, count) != count);
+        }
+    }
+
+    // Identity is per animation, including the deferred draw and final put-away.
+    // A pooled controller can be used again before the old coroutine resumes.
+    internal sealed class AnimationRun
+    {
+        public bool Observed;
+        public bool Announced;
+        public bool Ending;
+        public Player.AbstractHandsController Dropping;
+        public bool Dropped;
+        public int SwapRevision;
+        public LoadAmmoBundleController Controller;
+    }
+
     // per-player session bag. one of these per Player that has ever started a load.
     // keeps everything that used to be on the static LoadAmmoAnimState class so
     // multi-player setups (Fika) can run independent sessions side by side.
@@ -48,11 +80,10 @@ namespace Manimal.LoadAmmoAnim.Patches
     {
         // tracks how many LoadMagazineProcess sessions are alive for this player. the
         // visible anim only starts on the 0 to 1 edge.
-        public int LoadingCount;
-
-        public bool IsOurAnimation;
-        public LoadAmmoBundleController ActiveController;
-        public Coroutine LoopCoroutine;
+        public LoadBatch Loads = new LoadBatch();
+        public AnimationRun Run;
+        public bool IsOurAnimation => Run != null && !Run.Ending;
+        public LoadAmmoBundleController ActiveController => Run?.Controller;
 
         // seconds per round at the player's current mag drills level. reset from
         // _loadOneAmmoSpeed each session, then follows _cooldown per round for the elite ramp.
@@ -82,7 +113,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         // set when the real magazine model is in use instead of a baked mesh.
         public LiveMagVisual Live;
 
-        public bool IsLoading => LoadingCount > 0;
+        public bool IsLoading => Loads.IsLoading;
     }
 
     // registry of per-player sessions. patches that have a Player handle look up
@@ -127,13 +158,8 @@ namespace Manimal.LoadAmmoAnim.Patches
             var s = Get(player);
             // only start a new anim on the 0 to 1 edge. anything else is just an extra
             // session piling on top of one we are already animating for.
-            if (s.LoadingCount++ == 0 && !s.IsOurAnimation)
-            {
-                s.DrawPhasePending = true;
-                player.StartCoroutine(LoadAmmoAnimDriver.StartNextFrame(player));
-                // notify Fika compat layer so it can broadcast.
-                LoadAmmoAnimEvents.RaiseStarted(player, s.CurrentMagTemplateId, s.LoadOneAmmoSpeed);
-            }
+            if (s.Loads.Begin() && !s.IsOurAnimation)
+                LoadAmmoAnimDriver.QueueStart(player, s, observed: false);
         }
 
         public static void RemoveDestroyed()
@@ -163,9 +189,10 @@ namespace Manimal.LoadAmmoAnim.Patches
 
         public static void TrackLoadEnd(Player player, Task<IResult> process)
         {
-            if (player == null) return;
-            if (process == null) OnLoadingEnded(player);
-            else process.ContinueWith(_ => OnLoadingEnded(player));
+            var batch = TryGet(player)?.Loads;
+            if (batch == null) return;
+            if (process == null || process.IsCompleted) batch.End();
+            else process.ContinueWith(_ => batch.End(), TaskScheduler.Default);
         }
 
         private static Player LocalOwner(InventoryController owner)
@@ -176,16 +203,7 @@ namespace Manimal.LoadAmmoAnim.Patches
 
         public static void OnLoadingEnded(Player player)
         {
-            var s = TryGet(player);
-            if (s == null) return;
-            if (--s.LoadingCount < 0) s.LoadingCount = 0;
-        }
-
-        // hard reset for LoadingCount, used when the stall logic decides things have gone off the rails.
-        internal static void ForceResetLoading(Player player)
-        {
-            var s = TryGet(player);
-            if (s != null) s.LoadingCount = 0;
+            TryGet(player)?.Loads.End();
         }
     }
 
@@ -204,133 +222,253 @@ namespace Manimal.LoadAmmoAnim.Patches
         // ceiling on the put-away wait. clip is roughly 1s.
         private const float PutAwayMaxWaitSeconds = 1.5f;
 
-        // CLA can dip LoadingCount to 0 for a tick between bullets, so we wait this
+        // CLA can finish a load for a tick between bullets, so we wait this
         // long before deciding the session is actually over.
         private const float ClaStopTimeoutSeconds = 0.3f;
 
         // process-wide flag, the asset cache is shared across players.
         private static bool _bundleWarmed;
 
-        public static IEnumerator StartNextFrame(Player player)
+        internal static void QueueStart(Player player, PlayerSession session, bool observed)
         {
-            // wait one frame so LoadMagazineProcess.Start can finish its synchronous setup.
-            // proceeding inline races the inventory state.
-            yield return null;
-            if (player == null) yield break;
-
-            var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null || !session.IsLoading) yield break;
-
-            var bundleItem = CreateBundleItem();
-            if (bundleItem == null)
+            var hands = player.HandsController;
+            var previous = session.Run;
+            // Reliable ordered packets can deliver Stop and Start before EFT's
+            // hide callback fires. Continue that one drop with the newest magazine.
+            if (observed && previous != null && previous.Observed && previous.Ending
+                && !ReferenceEquals(previous.Dropping, null)
+                && (hands == null || ReferenceEquals(hands, previous.Dropping)))
             {
-                Plugin.LogSource?.LogWarning("[LoadAmmoAnim] could not obtain bundle item, skipping animation.");
-                yield break;
+                previous.Ending = false;
+                return;
+            }
+            if (hands == null || hands.Destroyed)
+            {
+                if (observed) session.Loads = new LoadBatch();
+                return;
             }
 
-            // raid-start warm-up hasnt finished yet, so retain the bundle inline here.
-            // the first reload of the raid sometimes lands on this path. every reload
-            // after is a no-op since _bundleWarmed sticks around.
-            if (!_bundleWarmed)
-            {
-                var usePrefab = bundleItem.UsePrefab;
-                if (usePrefab != null)
-                {
-                    var poolManager = Singleton<ObjectsFactory>.Instance;
-                    if (poolManager?.EasyAssets != null)
-                    {
-                        var retainTask = poolManager.EasyAssets.RetainSeparateTask(new[] { usePrefab.path });
-                        while (!retainTask.IsCompleted) yield return null;
-
-                        if (!retainTask.IsFaulted && retainTask.Result?.LoadingJob != null)
-                        {
-                            var loadTask = retainTask.Result.LoadingJob;
-                            while (!loadTask.IsCompleted) yield return null;
-                        }
-                        _bundleWarmed = true;
-                    }
-                }
-            }
-
-            TryStart(player, bundleItem);
+            // A new load can arrive while the last put-away is still on screen.
+            // Reuse that bundle without dropping it again. Old work loses ownership.
+            var run = new AnimationRun { Observed = observed };
+            if (previous != null && ReferenceEquals(previous.Controller, hands))
+                run.Controller = previous.Controller;
+            else if (previous != null)
+                ClearMagVisual(session);
+            session.Run = run;
+            session.DrawPhasePending = !observed;
+            RunCoroutine(player, run, StartNextFrame(player, run, hands));
         }
 
-        private static void TryStart(Player player, LoadAmmoBundleItem bundleItem)
+        private static bool Current(Player player, AnimationRun run) =>
+            player != null && LoadAmmoAnimState.TryGet(player)?.Run == run;
+
+        // Unity stops an iterator that throws. Always release our hands on that path.
+        private static void RunCoroutine(Player player, AnimationRun run, IEnumerator routine,
+            bool canFinishInline = false)
         {
-            var session = LoadAmmoAnimState.Get(player);
-            session.IsOurAnimation = true;
-
-            try { player.StopBlindFire(); } catch { }
-            try { player.RemoveLeftHandItem(); } catch { }
-
-            // hand-stitched controller swap. Player.Proceed<T> uses ObjectsFactory.CreateItem
-            // as its factory, which reads the item's Prefab field. our bundle is on UsePrefab,
-            // so Proceed loads PortableRangeFinder's default mesh and Setup NREs trying
-            // to find the WeaponPrefab component.
-            //
-            // Drop fires the current weapon's put-away. when it finishes, our callback
-            // does destroy + create + spawn back-to-back so PWA never sees stale transforms.
-            player.DropCurrentController(
-                () => CreateAndSpawnBundleController(player, bundleItem),
-                fastDrop: false,
-                nextControllerItem: bundleItem);
-        }
-
-        // post-drop callback. CreateItemUsablePrefab is the factory delegate that reads
-        // UsePrefab where our bundle path lives.
-        private static void CreateAndSpawnBundleController(Player player, LoadAmmoBundleItem bundleItem)
-        {
-            var session = LoadAmmoAnimState.Get(player);
             try
             {
-                if (player.HandsController != null)
-                {
-                    try { player.DestroyController(); }
-                    catch (Exception ex)
-                    {
-                        Plugin.LogSource?.LogError(
-                            $"[LoadAmmoAnim] DestroyController in spawn callback: {ex.Message}");
-                    }
-                }
-
-                var controller = Player.ItemHandsController.smethod_1<LoadAmmoBundleController>(
-                    player,
-                    bundleItem,
-                    new Player.ItemHandsController.Delegate8(
-                        Singleton<ObjectsFactory>.Instance.CreateItemUsablePrefab));
-
-                if (controller == null)
-                {
-                    Plugin.LogSource?.LogError("[LoadAmmoAnim] smethod_1 returned null controller.");
-                    session.IsOurAnimation = false;
-                    return;
-                }
-
-                Player.UsableItemController.Setup<LoadAmmoBundleController>(controller, player);
-
-                // SpawnController calls controller.Spawn(1f, ...) which forces animator
-                // speed to 1f and registers the equip-event callback. by the time that
-                // callback resolves the draw clip is already done, so we set animSpeed
-                // synchronously after SpawnController returns. that way it applies to
-                // the entire draw, not just the post-draw loop.
-                player.SpawnController(controller, () => { });
-
-                session.ActiveController = controller;
-
-                // tie playback to the player's current mag-drills speed.
-                var firearmsAnim = controller.FirearmsAnimator;
-                if (firearmsAnim != null && session.LoadOneAmmoSpeed > 0f)
-                    firearmsAnim.SetAnimationSpeed(1f / session.LoadOneAmmoSpeed);
-
-                ApplyMeshSelection(player);
-                session.LoopCoroutine = player.StartCoroutine(AnimLoop(player, controller));
+                // A synchronous swap can complete without returning a Coroutine.
+                if (player.StartCoroutine(Guarded(player, run, routine)) == null && !canFinishInline
+                    && Current(player, run))
+                    EndRun(player, run, false);
             }
             catch (Exception ex)
             {
-                Plugin.LogSource?.LogError(
-                    $"[LoadAmmoAnim] CreateAndSpawnBundleController threw: {ex.GetType().Name}: {ex.Message}");
-                session.IsOurAnimation = false;
+                Plugin.LogSource?.LogError($"[LoadAmmoAnim] Starting animation coroutine: {ex.Message}");
+                EndRun(player, run, false);
             }
+        }
+
+        private static IEnumerator Guarded(Player player, AnimationRun run, IEnumerator routine)
+        {
+            while (Current(player, run))
+            {
+                bool more;
+                try { more = routine.MoveNext(); }
+                catch (Exception ex)
+                {
+                    Plugin.LogSource?.LogError($"[LoadAmmoAnim] Animation interrupted: {ex}");
+                    EndRun(player, run, false);
+                    yield break;
+                }
+                if (!more) yield break;
+                yield return routine.Current;
+            }
+        }
+
+        private static bool CanDrop(Player player, Player.AbstractHandsController original) =>
+            original != null && !original.Destroyed && ReferenceEquals(player.HandsController, original);
+
+        private static IEnumerator StartNextFrame(Player player, AnimationRun run, Player.AbstractHandsController original)
+        {
+            yield return null;
+            var session = LoadAmmoAnimState.TryGet(player);
+            if (!session.IsLoading || !CanDrop(player, original))
+            {
+                EndRun(player, run, false);
+                yield break;
+            }
+
+            var bundleItem = run.Controller == null ? CreateBundleItem() : null;
+            if (run.Controller == null && bundleItem == null)
+            {
+                Plugin.LogSource?.LogWarning("[LoadAmmoAnim] could not obtain bundle item, skipping animation.");
+                EndRun(player, run, false);
+                yield break;
+            }
+
+            if (!_bundleWarmed && bundleItem?.UsePrefab != null)
+            {
+                var assets = Singleton<ObjectsFactory>.Instance?.EasyAssets;
+                if (assets != null)
+                {
+                    var retain = assets.RetainSeparateTask(new[] { bundleItem.UsePrefab.path });
+                    while (!retain.IsCompleted && session.IsLoading) yield return null;
+                    if (session.IsLoading)
+                    {
+                        var job = retain.Result?.LoadingJob;
+                        while (job != null && !job.IsCompleted && session.IsLoading) yield return null;
+                        if (job != null && (job.IsCanceled || job.IsFaulted))
+                            throw new InvalidOperationException("Bundle loading failed.");
+                        _bundleWarmed = session.IsLoading;
+                    }
+                }
+            }
+
+            if (!session.IsLoading || !CanDrop(player, original))
+            {
+                EndRun(player, run, false);
+                yield break;
+            }
+
+            if (!run.Observed)
+            {
+                run.Announced = true;
+                LoadAmmoAnimEvents.RaiseStarted(player, session.CurrentMagTemplateId, session.LoadOneAmmoSpeed);
+                if (!Current(player, run)) yield break;
+            }
+            if (run.Controller != null)
+            {
+                ClearMagVisual(session);
+                BeginPlayback(player, run, redraw: true);
+                yield break;
+            }
+
+            try { player.StopBlindFire(); } catch { }
+            try { player.RemoveLeftHandItem(); } catch { }
+            if (!Current(player, run) || !CanDrop(player, original))
+            {
+                EndRun(player, run, false);
+                yield break;
+            }
+
+            run.Dropping = original;
+            try
+            {
+                player.DropCurrentController(
+                    () => CreateAndSpawnBundleController(player, run, original, bundleItem),
+                    fastDrop: false, nextControllerItem: bundleItem);
+            }
+            catch
+            {
+                run.Dropping = null;
+                run.Dropped = player.HandsController == null;
+                throw;
+            }
+
+            // Another action can take the hands without ever delivering our hide
+            // callback. Retire the run so CLA and remote players aren't left waiting.
+            while (!ReferenceEquals(run.Dropping, null))
+            {
+                yield return null;
+                if (ReferenceEquals(run.Dropping, null)) yield break;
+                if (player.HandsController != null && ReferenceEquals(player.HandsController, original))
+                    continue;
+                run.Dropping = null;
+                run.Dropped = player.HandsController == null;
+                EndRun(player, run, false);
+                yield break;
+            }
+        }
+
+        private static void CreateAndSpawnBundleController(Player player, AnimationRun run,
+            Player.AbstractHandsController original, LoadAmmoBundleItem bundleItem)
+        {
+            if (!Current(player, run) || !ReferenceEquals(run.Dropping, original)) return;
+            run.Dropping = null;
+            try
+            {
+                var hands = player.HandsController;
+                if (hands != null && !ReferenceEquals(hands, original))
+                {
+                    EndRun(player, run, false);
+                    return;
+                }
+
+                // After Drop completes only its original controller may be removed.
+                run.Dropped = true;
+                if (hands != null) player.DestroyController();
+                if (!Current(player, run)) return;
+                var session = LoadAmmoAnimState.TryGet(player);
+                if (player.HandsController != null || run.Ending || !session.IsLoading)
+                {
+                    EndRun(player, run, false);
+                    return;
+                }
+
+                // The bundle lives on UsePrefab rather than the item's default Prefab.
+                var controller = Player.ItemHandsController.smethod_1<LoadAmmoBundleController>(
+                    player, bundleItem, new Player.ItemHandsController.Delegate8(
+                        Singleton<ObjectsFactory>.Instance.CreateItemUsablePrefab));
+                if (controller == null)
+                    throw new InvalidOperationException("The bundle factory returned no controller.");
+
+                try
+                {
+                    Player.UsableItemController.Setup<LoadAmmoBundleController>(controller, player);
+                    if (controller.BundleAnimator == null)
+                        throw new InvalidOperationException("The bundle has no animator.");
+                }
+                catch
+                {
+                    // Setup failed before SpawnController attached the component.
+                    // DestroyController only knows about a controller already in hands.
+                    if (Current(player, run) && player.HandsController == null && controller != null)
+                    {
+                        try { controller.Destroy(); }
+                        finally { UnityEngine.Object.Destroy(controller); }
+                    }
+                    throw;
+                }
+                if (!Current(player, run) || player.HandsController != null)
+                {
+                    EndRun(player, run, false);
+                    return;
+                }
+                run.Controller = controller;
+                player.SpawnController(controller, () => { });
+                BeginPlayback(player, run, redraw: false);
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogSource?.LogError($"[LoadAmmoAnim] CreateAndSpawnBundleController threw: {ex}");
+                EndRun(player, run, false);
+            }
+        }
+
+        private static void BeginPlayback(Player player, AnimationRun run, bool redraw)
+        {
+            if (!CanPlay(player, run)) return;
+            var session = LoadAmmoAnimState.TryGet(player);
+            var controller = run.Controller;
+            if (controller.FirearmsAnimator != null && session.LoadOneAmmoSpeed > 0f)
+                controller.FirearmsAnimator.SetAnimationSpeed(1f / session.LoadOneAmmoSpeed);
+
+            ApplyMeshSelection(player);
+            if (redraw) controller.PlayDraw();
+            RunCoroutine(player, run, AnimLoop(player, run));
         }
 
         // builds a throwaway bundle item that only lives in memory. it never enters
@@ -439,16 +577,12 @@ namespace Manimal.LoadAmmoAnim.Patches
         private static void ClearMagVisual(PlayerSession session)
         {
             if (session == null) return;
-            if (session.Live)
-            {
-                session.Live.Detach();
-                session.Live = null;
-            }
-            if (session.ActiveRenderer != null)
-            {
-                session.ActiveRenderer.enabled = false;
-                session.ActiveRenderer = null;
-            }
+            var live = session.Live;
+            var renderer = session.ActiveRenderer;
+            session.Live = null;
+            session.ActiveRenderer = null;
+            if (renderer != null) renderer.enabled = false;
+            if (live) live.Detach();
         }
 
         // the game can finish loading a round before the hands have pushed it in. cutting to the
@@ -465,243 +599,196 @@ namespace Manimal.LoadAmmoAnim.Patches
                 yield return null;
         }
 
-        // immediate teardown. used when bailing without animating.
-        public static void StopAnimationInstantly(Player player)
+        private static bool OwnsHands(Player player, AnimationRun run) =>
+            run.Controller != null && ReferenceEquals(player.HandsController, run.Controller);
+
+        private static bool CanPlay(Player player, AnimationRun run)
         {
-            var session = LoadAmmoAnimState.TryGet(player);
-            ClearMagVisual(session);
-            if (player?.HandsController is LoadAmmoBundleController)
-            {
-                try { player.DestroyController(); }
-                catch (Exception ex)
-                {
-                    Plugin.LogSource?.LogError(
-                        $"[LoadAmmoAnim] DestroyController failed: {ex.GetType().Name}: {ex.Message}");
-                }
-            }
+            if (!Current(player, run) || run.Ending) return false;
+            if (OwnsHands(player, run)) return true;
+            EndRun(player, run, false);
+            return false;
         }
 
-        // terminal teardown. play put-away with the mesh visible, then once the mag
-        // is off-screen disable it, destroy the controller, equip the last weapon.
-        // DestroyController + TrySetLastEquippedWeapon back-to-back hits Process.Execute's
-        // null-hands fast-path so the swap is synchronous and PWA rebinds cleanly.
-        internal static IEnumerator PlayPutawayThenRestore(
-            Player player,
-            LoadAmmoBundleController controller)
+        // CLA is already inside TrySetLastEquippedWeapon. Leave the equip to its caller.
+        internal static void StopAnimationInstantly(Player player)
         {
-            controller?.PlayPutAway();
+            var run = LoadAmmoAnimState.TryGet(player)?.Run;
+            if (run != null) EndRun(player, run, false, equip: false);
+        }
 
+        private static void EndRun(Player player, AnimationRun run, bool putAway, bool equip = true)
+        {
+            if (!Current(player, run)) return;
+            var session = LoadAmmoAnimState.TryGet(player);
+            run.Ending = true;
+            session.DrawPhasePending = false;
+            if (run.Observed) session.Loads = new LoadBatch();
+            if (run.Announced)
+            {
+                run.Announced = false;
+                LoadAmmoAnimEvents.RaiseStopped(player, putAway);
+            }
+            if (!Current(player, run)) return;
+
+            // A remote stop can beat the weapon's hide callback. Let that callback
+            // finish the drop and restore the weapon without spawning a bundle.
+            if (!ReferenceEquals(run.Dropping, null) && equip) return;
+            if (putAway && OwnsHands(player, run))
+                RunCoroutine(player, run, PlayPutawayThenRestore(player, run));
+            else
+                RestoreHands(player, run, equip);
+        }
+
+        private static IEnumerator PlayPutawayThenRestore(Player player, AnimationRun run)
+        {
+            run.Controller.PlayPutAway();
             float deadline = Time.unscaledTime + PutAwayMaxWaitSeconds;
-            while (Time.unscaledTime < deadline)
-            {
-                if (controller == null) break;
-                if (controller.IsPutAwayNearlyDone()) break;
+            while (Time.unscaledTime < deadline && OwnsHands(player, run)
+                   && !run.Controller.IsPutAwayNearlyDone())
                 yield return null;
-            }
 
+            RestoreHands(player, run, true);
+        }
+
+        private static void RestoreHands(Player player, AnimationRun run, bool equip)
+        {
+            if (!Current(player, run)) return;
             var session = LoadAmmoAnimState.TryGet(player);
             ClearMagVisual(session);
+            if (!Current(player, run)) return;
+            session.Run = null;
 
-            if (player == null) yield break;
-
-            if (player.HandsController is LoadAmmoBundleController)
+            // Never remove a replacement, even another LoadAmmoBundleController.
+            // If the factory failed after removing the weapon, there is no owner yet.
+            if (!run.Dropped && ReferenceEquals(run.Controller, null)) return;
+            if (player.HandsController != null)
             {
+                if (!OwnsHands(player, run)) return;
                 try { player.DestroyController(); }
                 catch (Exception ex)
                 {
-                    Plugin.LogSource?.LogError(
-                        $"[LoadAmmoAnim] DestroyController failed: {ex.GetType().Name}: {ex.Message}");
+                    Plugin.LogSource?.LogError($"[LoadAmmoAnim] DestroyController failed: {ex}");
                 }
             }
 
-            if (!(player.HandsController is Player.FirearmController))
-                player.TrySetLastEquippedWeapon(true, null);
+            if (!equip || player == null || player.HandsController != null
+                || session.Run != null || LoadAmmoAnimState.TryGet(player) != session) return;
+            try { player.TrySetLastEquippedWeapon(true, null); }
+            catch (Exception ex)
+            {
+                Plugin.LogSource?.LogError($"[LoadAmmoAnim] Restoring weapon failed: {ex}");
+            }
         }
 
-        // entry point for the Fika compat layer to start the anim on a remote
-        // (observed) player when a Start packet arrives. doesnt fire AnimStarted —
-        // only the local LoadMagazineProcess path does, to avoid re-broadcast loops.
-        //
-        // sets LoadingCount = 1 manually so AnimLoop's IsLoading check passes
-        // until StopBundleAnim flips it back. observed players have no
-        // LoadMagazineProcess to drive the count naturally.
+        // Observed players have no local load task. The stop packet ends their
+        // synthetic load, and their playback never broadcasts events back.
         internal static void StartBundleAnim(Player player, string magTemplateId, float loadOneAmmoSpeed)
         {
             if (player == null || !MagAnimLookup.TryResolveRemote(magTemplateId, out var donor)) return;
             var session = LoadAmmoAnimState.Get(player);
-            // already running for this player (eg. duplicate packet) — ignore.
             if (session.IsOurAnimation) return;
 
             session.LoadOneAmmoSpeed = loadOneAmmoSpeed > 0f ? loadOneAmmoSpeed : 1f;
             session.CurrentMagTemplateId = magTemplateId;
             session.AnimationTemplateId = donor;
-            session.CurrentMag = null;          // observed: we dont have the source's mag item
-            session.LoadingCount = 1;           // synthetic, kept up by Stop packet
-            session.DrawPhasePending = false;   // LoadMagazineDrawDelayPatch is local-only
-
-            player.StartCoroutine(StartNextFrame(player));
+            session.CurrentMag = null;
+            session.Loads = new LoadBatch();
+            session.Loads.Begin();
+            QueueStart(player, session, observed: true);
         }
 
-        // entry point for the Fika compat layer to end an observed player's anim
-        // when a Stop packet arrives. playPutAway=true gives the put-away clip,
-        // false destroys instantly. doesnt fire AnimStopped to avoid re-broadcast.
         internal static void StopBundleAnim(Player player, bool playPutAway)
         {
-            var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null || (!session.IsLoading && !session.IsOurAnimation)) return;
-
-            var controller = session.ActiveController;
-            session.LoadingCount = 0;
-            session.IsOurAnimation = false;
-
-            if (playPutAway && controller != null && player != null)
-                player.StartCoroutine(PlayPutawayThenRestore(player, controller));
-            else
-                StopAnimationInstantly(player);
+            var run = LoadAmmoAnimState.TryGet(player)?.Run;
+            if (run != null && run.Observed && !run.Ending) EndRun(player, run, playPutAway);
         }
 
-        // entry point for the Fika compat layer to swap the visible mag mesh on
-        // an observed player when a SwapMesh packet arrives. mirrors the inline
-        // chained-mag block inside AnimLoop. doesnt fire MagSwapped.
         internal static void SwapMagMesh(Player player, string newMagTemplateId)
         {
             var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null || !session.IsOurAnimation) return;
+            var run = session?.Run;
+            if (run == null || !run.Observed || run.Ending) return;
             if (!MagAnimLookup.TryResolveRemote(newMagTemplateId, out var donor))
             {
-                // Older clients may chain a belt onto a visible magazine.
                 StopBundleAnim(player, true);
                 return;
             }
             session.CurrentMagTemplateId = newMagTemplateId;
             session.AnimationTemplateId = donor;
-            var controller = session.ActiveController;
-            if (controller != null && player != null)
-                player.StartCoroutine(SwapMagMeshCoroutine(player, controller));
+            if (run.Controller != null && CanPlay(player, run))
+                RunCoroutine(player, run, SwapMagMeshCoroutine(player, run, ++run.SwapRevision),
+                    canFinishInline: true);
         }
 
-        private static IEnumerator SwapMagMeshCoroutine(Player player, LoadAmmoBundleController controller)
+        private static IEnumerator SwapMagMeshCoroutine(Player player, AnimationRun run, int revision)
         {
+            var controller = run.Controller;
             controller.PlayPutAway();
-
             float deadline = Time.unscaledTime + PutAwayMaxWaitSeconds;
-            while (Time.unscaledTime < deadline)
-            {
-                if (controller == null) break;
-                if (controller.IsPutAwayNearlyDone()) break;
+            while (Time.unscaledTime < deadline && CanPlay(player, run) && revision == run.SwapRevision
+                   && !controller.IsPutAwayNearlyDone())
                 yield return null;
-            }
 
+            if (!CanPlay(player, run) || revision != run.SwapRevision) yield break;
             var session = LoadAmmoAnimState.TryGet(player);
             ClearMagVisual(session);
             ApplyMeshSelection(player);
-
+            if (!run.Observed) LoadAmmoAnimEvents.RaiseMagSwapped(player, session.CurrentMagTemplateId);
             controller.PlayDraw();
         }
 
-        private static IEnumerator AnimLoop(Player player, LoadAmmoBundleController controller)
+        private static IEnumerator AnimLoop(Player player, AnimationRun run)
         {
             var session = LoadAmmoAnimState.Get(player);
+            var controller = run.Controller;
             bool claInstalled = ContinuousLoadAmmoCompat.IsInstalled;
             float idleSince = -1f;
-
-            // snapshot the mag this session was started for. once the next mag's
-            // LoadMagazineProcess.Start fires, CurrentMag gets overwritten, so we cant
-            // trust it inside the loop body.
             Magazine sessionMag = session.CurrentMag;
 
-            while (session.IsOurAnimation)
+            while (true)
             {
                 yield return null;
-
-                if (!session.IsOurAnimation || controller == null)
-                    break;
-
+                if (!CanPlay(player, run)) yield break;
                 controller.KeepInFamily();
 
+                bool filled = sessionMag != null && sessionMag.Count >= sessionMag.MaxCount;
                 if (!session.IsLoading)
                 {
-                    bool filled = sessionMag != null && sessionMag.Count >= sessionMag.MaxCount;
-
-                    if (!claInstalled)
+                    if (claInstalled)
                     {
-                        var finish = FinishRound(session, controller, filled);
-                        while (finish.MoveNext()) yield return null;
-                        if (session.IsLoading) continue;
-
-                        // always run put-away + destroy + re-equip, regardless of
-                        // inventory state. instant-teardown leaves PWA stale.
-                        session.IsOurAnimation = false;
-                        LoadAmmoAnimEvents.RaiseStopped(player, true);
-                        if (player != null)
-                            player.StartCoroutine(PlayPutawayThenRestore(player, controller));
-                        break;
+                        if (idleSince < 0f) idleSince = Time.realtimeSinceStartup;
+                        if (Time.realtimeSinceStartup - idleSince < ClaStopTimeoutSeconds) continue;
                     }
 
-                    if (idleSince < 0f) idleSince = Time.realtimeSinceStartup;
-                    if (Time.realtimeSinceStartup - idleSince >= ClaStopTimeoutSeconds)
-                    {
-                        var finish = FinishRound(session, controller, filled);
-                        while (finish.MoveNext()) yield return null;
-                        if (session.IsLoading) continue;
-
-                        session.IsOurAnimation = false;
-                        LoadAmmoAnimEvents.RaiseStopped(player, true);
-                        if (player != null)
-                            player.StartCoroutine(PlayPutawayThenRestore(player, controller));
-                        break;
-                    }
-
-                    continue;
+                    var finish = FinishRound(session, controller, filled);
+                    while (CanPlay(player, run) && finish.MoveNext()) yield return null;
+                    if (!CanPlay(player, run)) yield break;
+                    if (session.IsLoading) continue;
+                    EndRun(player, run, true);
+                    yield break;
                 }
 
                 idleSince = -1f;
+                if (!filled) continue;
+                var finishFull = FinishRound(session, controller, true);
+                while (CanPlay(player, run) && finishFull.MoveNext()) yield return null;
+                if (!CanPlay(player, run)) yield break;
 
-                if (sessionMag != null && sessionMag.Count >= sessionMag.MaxCount)
+                if (session.CurrentMag != null && session.CurrentMag != sessionMag)
                 {
-                    var finishFull = FinishRound(session, controller, true);
-                    while (finishFull.MoveNext()) yield return null;
-
-                    bool nextMagAlreadyLoading = session.CurrentMag != null
-                                                 && session.CurrentMag != sessionMag;
-
-                    // chained mag. play put-away, swap mesh while off-screen, play
-                    // draw, all on the same controller. keeps the controller alive
-                    // across the swap so the next mag flows in seamlessly.
-                    if (nextMagAlreadyLoading)
-                    {
-                        controller.PlayPutAway();
-
-                        float deadline = Time.unscaledTime + PutAwayMaxWaitSeconds;
-                        while (Time.unscaledTime < deadline)
-                        {
-                            if (controller == null) break;
-                            if (controller.IsPutAwayNearlyDone()) break;
-                            yield return null;
-                        }
-
-                        ClearMagVisual(session);
-                        ApplyMeshSelection(player);
-                        sessionMag = session.CurrentMag;
-                        LoadAmmoAnimEvents.RaiseMagSwapped(player, session.CurrentMagTemplateId);
-
-                        controller.PlayDraw();
-                        continue;
-                    }
-
-                    // terminal. put-away + destroy + re-equip.
-                    session.IsOurAnimation = false;
-                    LoadAmmoAnimState.ForceResetLoading(player);
-                    LoadAmmoAnimEvents.RaiseStopped(player, true);
-                    if (player != null)
-                        player.StartCoroutine(PlayPutawayThenRestore(player, controller));
-
-                    break;
+                    // Keep the controller across a chained load. Swap while off-screen.
+                    var swap = SwapMagMeshCoroutine(player, run, ++run.SwapRevision);
+                    while (swap.MoveNext()) yield return null;
+                    if (!CanPlay(player, run)) yield break;
+                    sessionMag = session.CurrentMag;
+                    continue;
                 }
-            }
 
-            session.LoopCoroutine = null;
-            session.ActiveController = null;
+                session.Loads = new LoadBatch();
+                EndRun(player, run, true);
+                yield break;
+            }
         }
     }
 
@@ -720,7 +807,7 @@ namespace Manimal.LoadAmmoAnim.Patches
                 __instance._sourceAmmo, __instance._loadOneAmmoSpeed);
 
         // Start returns a Task that resolves when the session ends. hook the
-        // continuation so LoadingCount decrements no matter how it ends.
+        // continuation so the captured batch decrements no matter how it ends.
         [PatchPostfix]
         private static void Postfix(Player __state, Task<IResult> __result) =>
             LoadAmmoAnimState.TrackLoadEnd(__state, __result);
@@ -749,7 +836,8 @@ namespace Manimal.LoadAmmoAnim.Patches
             {
                 session.LoadOneAmmoSpeed = cooldown;
                 var controller = session.ActiveController;
-                if (controller && controller.FirearmsAnimator != null)
+                if (session.IsOurAnimation && controller && ReferenceEquals(player.HandsController, controller)
+                    && controller.FirearmsAnimator != null)
                     controller.FirearmsAnimator.SetAnimationSpeed(1f / cooldown);
             }
 

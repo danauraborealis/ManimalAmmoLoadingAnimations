@@ -43,7 +43,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         {
             if (!__instance.IsYourPlayer) return true;
             var session = LoadAmmoAnimState.TryGet(__instance);
-            if (session != null && session.IsLoading) return false;
+            if (session?.Run != null) return false;
             return true;
         }
     }
@@ -101,9 +101,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         {
             if (!__instance.IsYourPlayer) return;
             var session = LoadAmmoAnimState.TryGet(__instance);
-            if (session == null || !session.IsOurAnimation) return;
-
-            session.IsOurAnimation = false;
+            if (session?.Run == null) return;
             LoadAmmoAnimDriver.StopAnimationInstantly(__instance);
         }
     }

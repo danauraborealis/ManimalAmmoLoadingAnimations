@@ -186,8 +186,48 @@ namespace Manimal.LoadAmmoAnim
             ShiftTravel = 0.0144751f,
         };
 
+        private static readonly MagAnimFamily toz2 = new MagAnimFamily
+        {
+            Key = "toz2", StateSuffix = " ak762_30",
+            SeatPos = new Vector3(-0.0001633f, 0.1119569f, 0.0003909f),
+            SeatRot = new Quaternion(0.029035f, 3e-07f, -0.0f, 0.9995784f),
+            AnimSeatRot = new Quaternion(0.0297213f, 0.0005033f, -0.0159531f, 0.9994308f),
+            ShiftTravel = 0.0186355f,
+        };
+
+        private static readonly MagAnimFamily toz4 = new MagAnimFamily
+        {
+            Key = "toz4", StateSuffix = " ak762_30",
+            SeatPos = new Vector3(-0.0001633f, 0.1119569f, 0.0003909f),
+            SeatRot = new Quaternion(0.029035f, 3e-07f, -0.0f, 0.9995784f),
+            AnimSeatRot = new Quaternion(0.0297213f, 0.0005033f, -0.0159531f, 0.9994308f),
+            ShiftTravel = 0.0186355f,
+        };
+
+        private static readonly MagAnimFamily toz5 = new MagAnimFamily
+        {
+            Key = "toz5", StateSuffix = " ak762_30",
+            SeatPos = new Vector3(-0.0001633f, 0.1119569f, 0.0003909f),
+            SeatRot = new Quaternion(0.029035f, 3e-07f, -0.0f, 0.9995784f),
+            AnimSeatRot = new Quaternion(0.0297213f, 0.0005033f, -0.0159531f, 0.9994308f),
+            ShiftTravel = 0.0186355f,
+        };
+
+        private static readonly MagAnimFamily m14_30 = new MagAnimFamily
+        {
+            Key = "m14_30", StateSuffix = " ak762_30",
+            SeatPos = new Vector3(0.0049023f, 0.1561752f, 0.0024027f),
+            SeatRot = new Quaternion(0.029035f, 3e-07f, -0.0f, 0.9995784f),
+            AnimSeatRot = new Quaternion(0.0240682f, 0.0166765f, -0.587289f, 0.8088475f),
+            ShiftTravel = 0.0123172f,
+        };
+
         private static readonly Dictionary<string, MagAnimFamily> ByTemplate = new Dictionary<string, MagAnimFamily>
         {
+            ["5addcce35acfc4001a5fc635"] = m14_30, // M14 7.62x51 30-round magazine
+            ["5a38ee51c4a282000c5a955c"] = toz2, // TOZ-106 20ga 2-round magazine
+            ["5a38ed75c4a28232996e40c6"] = toz4, // TOZ-106 20ga 4-round magazine
+            ["5c6161fb2e221600113fbde5"] = toz5, // TOZ-106 20ga 5-round magazine
             ["57838f0b2459774a256959b2"] = vss10, // VSS/VAL 9x39 6L24 10-round magazine
             ["57838f9f2459774a150289a0"] = vss20, // VSS/VAL 9x39 6L25 20-round magazine (Plum)
             ["6450ec2e7da7133e5a09ca96"] = vss20, // 9A-91 9x39 20-round magazine

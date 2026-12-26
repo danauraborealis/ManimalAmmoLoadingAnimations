@@ -34,6 +34,8 @@ namespace Manimal.LoadAmmoAnim
         public static bool IsHeadless => Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid);
 
         public static ManualLogSource LogSource;
+        public static ConfigEntry<AnimationStyle> Style;
+        public static ConfigEntry<bool> AnimateUnloading;
         public static ConfigEntry<bool> UseRealModels;
         public static ConfigEntry<bool> TraceHandoff;
         public static ConfigEntry<UnlistedMagRule> UnlistedMags;
@@ -41,6 +43,12 @@ namespace Manimal.LoadAmmoAnim
         private void Awake()
         {
             LogSource = Logger;
+            Style = Config.Bind("General", "Animation style", AnimationStyle.ABI,
+                "Whose loading animations to play. ABI: Arena Breakout Infinite. BSG: the official ones from live Tarkov. " +
+                "Can be changed in raid, the next magazine picks it up.");
+            AnimateUnloading = Config.Bind("General", "Unloading animations", true,
+                "Take the rounds out by hand when a magazine is unloaded in raid. Both styles use the official Tarkov animations " +
+                "for it. Off: unloading keeps the weapon in hand, like without the mod.");
             UseRealModels = Config.Bind("General", "Use real magazine and round models", true,
                 "Show the magazine being loaded and its rounds with the game's own models. Off: the mesh baked into the bundle.");
             UnlistedMags = Config.Bind("General", "Magazines without their own animations", UnlistedMagRule.SameWeaponOrAmmo,
@@ -66,6 +74,8 @@ namespace Manimal.LoadAmmoAnim
             // delay to fit the bundle's draw clip. driver-side, unrelated to controller dispatch.
             new LoadAmmoAnimDetectPatch().Enable();
             new LoadMagazineDrawDelayPatch().Enable();
+            new UnloadAmmoAnimDetectPatch().Enable();
+            new UnloadMagazineDelayPatch().Enable();
             new MagazineCacheWarmPatch().Enable();
             new RaidStartBundleWarmPatch().Enable();
 

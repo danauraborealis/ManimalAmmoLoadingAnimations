@@ -93,6 +93,30 @@ namespace Manimal.LoadAmmoAnim.Patches
         // the first bullet only. that way we only stretch the initial delay, not every one.
         public bool DrawPhasePending;
 
+        // rounds are coming out instead of going in.
+        public bool Unloading;
+
+        // the same as DrawPhasePending for unloading, but armed for every magazine: the first round
+        // waits for the hands to reach it.
+        public bool FirstRoundPending;
+        private TaskCompletionSource<bool> _hands;
+
+        // holstering, drawing and a swap together stay well under this
+        private const int HandsMaxWaitMs = 3000;
+
+        public Task WaitForHands()
+        {
+            ReleaseHands();
+            _hands = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return Task.WhenAny(_hands.Task, Task.Delay(HandsMaxWaitMs));
+        }
+
+        public void ReleaseHands()
+        {
+            _hands?.TrySetResult(true);
+            _hands = null;
+        }
+
         // template id of the mag we are loading. captured in LoadMagazineProcess.Start, so
         // ApplyMeshSelection knows which mesh to switch on.
         public string CurrentMagTemplateId;
@@ -107,8 +131,7 @@ namespace Manimal.LoadAmmoAnim.Patches
         // returns to pool clean.
         public MeshRenderer ActiveRenderer;
 
-        // the stack of ammo being loaded from, for the round shown in the hand.
-        public Ammo CurrentAmmo;
+        public MagazineRoundStack Rounds;
 
         // set when the real magazine model is in use instead of a baked mesh.
         public LiveMagVisual Live;
@@ -171,7 +194,16 @@ namespace Manimal.LoadAmmoAnim.Patches
         // Pass the owner of an animated load through Harmony's per-call state.
         // A skipped load must never decrement another load's count on completion.
         public static Player BeginLoad(
-            InventoryController owner, Magazine mag, Ammo sourceAmmo, float secondsPerRound)
+            InventoryController owner, Magazine mag, Ammo sourceAmmo, float secondsPerRound) =>
+            Begin(owner, mag, sourceAmmo, secondsPerRound, unloading: false);
+
+        public static Player BeginUnload(InventoryController owner, Magazine mag, float secondsPerRound) =>
+            Plugin.AnimateUnloading.Value && mag != null && mag.Count > 0 && ExtendedClips.CanUnload
+                ? Begin(owner, mag, null, secondsPerRound, unloading: true)
+                : null;
+
+        private static Player Begin(
+            InventoryController owner, Magazine mag, Ammo sourceAmmo, float secondsPerRound, bool unloading)
         {
             var player = LocalOwner(owner);
             if (player == null || !MagAnimLookup.TryResolve(mag?.Template as MagazineTemplate, out var donor)) return null;
@@ -180,8 +212,16 @@ namespace Manimal.LoadAmmoAnim.Patches
             if (secondsPerRound > 0f) session.LoadOneAmmoSpeed = secondsPerRound;
             session.CurrentMagTemplateId = mag.TemplateId;
             session.AnimationTemplateId = donor;
+            // Snapshot before Start can add a round, not after drawing the magazine.
+            // CLA can switch source stacks without starting a new animation.
+            if (!session.IsOurAnimation || session.CurrentMag != mag || session.Rounds == null
+                || session.Unloading != unloading)
+                session.Rounds = new MagazineRoundStack(mag, sourceAmmo) { Unloading = unloading };
+            else
+                session.Rounds.Source = sourceAmmo;
             session.CurrentMag = mag;
-            session.CurrentAmmo = sourceAmmo;
+            session.Unloading = unloading;
+            session.FirstRoundPending = unloading;
 
             OnLoadingStarted(player);
             return player;
@@ -218,6 +258,14 @@ namespace Manimal.LoadAmmoAnim.Patches
         // length of the bundle's draw clip. LoadMagazineDrawDelayPatch pads the
         // first-bullet wait by this, scaled to the actual playback speed.
         internal const float DrawClipSeconds = 0.667f;
+
+        // how long the other clips take when a round takes a second. every one is DrawClipSeconds long in the
+        // bundle. changing magazines takes as long as bsgs swap in either style
+        private const float LoadSwapSeconds = 0.867f;
+        // bsgs unloading loop is a third of a second, so the clips that go with it count triple
+        private const float UnloadDrawSeconds = 1f;
+        private const float UnloadPutAwaySeconds = 1.7f;
+        private const float UnloadSwapSeconds = 2.4f;
 
         // ceiling on the put-away wait. clip is roughly 1s.
         private const float PutAwayMaxWaitSeconds = 1.5f;
@@ -256,7 +304,7 @@ namespace Manimal.LoadAmmoAnim.Patches
             else if (previous != null)
                 ClearMagVisual(session);
             session.Run = run;
-            session.DrawPhasePending = !observed;
+            session.DrawPhasePending = !observed && !session.Unloading;
             RunCoroutine(player, run, StartNextFrame(player, run, hands));
         }
 
@@ -458,16 +506,27 @@ namespace Manimal.LoadAmmoAnim.Patches
             }
         }
 
+        private static float RoundSpeed(PlayerSession session) =>
+            session.LoadOneAmmoSpeed > 0f ? 1f / session.LoadOneAmmoSpeed : 1f;
+
+        private static float ClipSpeed(PlayerSession session, float seconds) =>
+            RoundSpeed(session) * DrawClipSeconds / seconds;
+
+        private static float DrawSpeed(PlayerSession session) =>
+            ClipSpeed(session, session.Unloading ? UnloadDrawSeconds : DrawClipSeconds);
+
+        private static float SwapSpeed(PlayerSession session) =>
+            ClipSpeed(session, session.Unloading ? UnloadSwapSeconds : LoadSwapSeconds);
+
         private static void BeginPlayback(Player player, AnimationRun run, bool redraw)
         {
             if (!CanPlay(player, run)) return;
             var session = LoadAmmoAnimState.TryGet(player);
             var controller = run.Controller;
-            if (controller.FirearmsAnimator != null && session.LoadOneAmmoSpeed > 0f)
-                controller.FirearmsAnimator.SetAnimationSpeed(1f / session.LoadOneAmmoSpeed);
 
             ApplyMeshSelection(player);
-            if (redraw) controller.PlayDraw();
+            controller.SetSpeeds(RoundSpeed(session), DrawSpeed(session));
+            if (redraw) controller.PlayDraw(DrawSpeed(session));
             RunCoroutine(player, run, AnimLoop(player, run));
         }
 
@@ -542,7 +601,7 @@ namespace Manimal.LoadAmmoAnim.Patches
 
             // a chained magazine can belong to another family: the draw that follows has to be its own
             if (session.ActiveController != null)
-                session.ActiveController.SelectMagazine(session.AnimationTemplateId);
+                session.ActiveController.SelectMagazine(session.AnimationTemplateId, session.Unloading);
 
             var prefabRoot = session.ActiveController?.ControllerGameObject;
             if (prefabRoot == null)
@@ -556,8 +615,7 @@ namespace Manimal.LoadAmmoAnim.Patches
             if (Plugin.UseRealModels.Value && session.CurrentMag != null)
             {
                 session.Live = LiveMagVisual.TryAttach(
-                    prefabRoot, player, session.CurrentMag, session.CurrentAmmo,
-                    session.ActiveController.BundleAnimator, session.ActiveController.Family);
+                    prefabRoot, player, session.CurrentMag, session.Rounds, session.ActiveController);
                 if (session.Live) return;
             }
 
@@ -599,6 +657,25 @@ namespace Manimal.LoadAmmoAnim.Patches
                 yield return null;
         }
 
+        // unloading: the round in the fingers has left the magazine already, so the loop plays out. the last one can
+        // still be waiting for its loop when the game is done with it
+        private static IEnumerator FinishUnload(PlayerSession session, LoadAmmoBundleController controller)
+        {
+            var live = session.Live;
+            if (live) live.Closing = true;
+            controller.MarkLoop();
+            float deadline = Time.unscaledTime + session.LoadOneAmmoSpeed * 2.5f;
+            while (controller && Time.unscaledTime < deadline)
+            {
+                if (controller.LoopEnded)
+                {
+                    if (!live || !live.Behind || !controller.InLoop) yield break;
+                    controller.MarkLoop();
+                }
+                yield return null;
+            }
+        }
+
         private static bool OwnsHands(Player player, AnimationRun run) =>
             run.Controller != null && ReferenceEquals(player.HandsController, run.Controller);
 
@@ -623,6 +700,8 @@ namespace Manimal.LoadAmmoAnim.Patches
             var session = LoadAmmoAnimState.TryGet(player);
             run.Ending = true;
             session.DrawPhasePending = false;
+            session.FirstRoundPending = false;
+            session.ReleaseHands();
             if (run.Observed) session.Loads = new LoadBatch();
             if (run.Announced)
             {
@@ -642,7 +721,9 @@ namespace Manimal.LoadAmmoAnim.Patches
 
         private static IEnumerator PlayPutawayThenRestore(Player player, AnimationRun run)
         {
-            run.Controller.PlayPutAway();
+            var hands = run.Controller;
+            hands.PlayPutAway(ClipSpeed(LoadAmmoAnimState.TryGet(player),
+                hands.Unloading ? UnloadPutAwaySeconds : DrawClipSeconds));
             float deadline = Time.unscaledTime + PutAwayMaxWaitSeconds;
             while (Time.unscaledTime < deadline && OwnsHands(player, run)
                    && !run.Controller.IsPutAwayNearlyDone())
@@ -683,8 +764,9 @@ namespace Manimal.LoadAmmoAnim.Patches
 
         // Observed players have no local load task. The stop packet ends their
         // synthetic load, and their playback never broadcasts events back.
-        internal static void StartBundleAnim(Player player, string magTemplateId, float loadOneAmmoSpeed)
+        internal static void StartBundleAnim(Player player, string magTemplateId, float loadOneAmmoSpeed, bool unloading = false)
         {
+            if (unloading && !ExtendedClips.CanUnload) return;
             if (player == null || !MagAnimLookup.TryResolveRemote(magTemplateId, out var donor)) return;
             var session = LoadAmmoAnimState.Get(player);
             if (session.IsOurAnimation) return;
@@ -692,7 +774,9 @@ namespace Manimal.LoadAmmoAnim.Patches
             session.LoadOneAmmoSpeed = loadOneAmmoSpeed > 0f ? loadOneAmmoSpeed : 1f;
             session.CurrentMagTemplateId = magTemplateId;
             session.AnimationTemplateId = donor;
+            session.Unloading = unloading;
             session.CurrentMag = null;
+            session.Rounds = null;
             session.Loads = new LoadBatch();
             session.Loads.Begin();
             QueueStart(player, session, observed: true);
@@ -704,18 +788,20 @@ namespace Manimal.LoadAmmoAnim.Patches
             if (run != null && run.Observed && !run.Ending) EndRun(player, run, playPutAway);
         }
 
-        internal static void SwapMagMesh(Player player, string newMagTemplateId)
+        internal static void SwapMagMesh(Player player, string newMagTemplateId, float loadOneAmmoSpeed = 0f, bool unloading = false)
         {
             var session = LoadAmmoAnimState.TryGet(player);
             var run = session?.Run;
             if (run == null || !run.Observed || run.Ending) return;
-            if (!MagAnimLookup.TryResolveRemote(newMagTemplateId, out var donor))
+            if (!MagAnimLookup.TryResolveRemote(newMagTemplateId, out var donor) || (unloading && !ExtendedClips.CanUnload))
             {
                 StopBundleAnim(player, true);
                 return;
             }
             session.CurrentMagTemplateId = newMagTemplateId;
             session.AnimationTemplateId = donor;
+            session.Unloading = unloading;
+            if (loadOneAmmoSpeed > 0f) session.LoadOneAmmoSpeed = loadOneAmmoSpeed;
             if (run.Controller != null && CanPlay(player, run))
                 RunCoroutine(player, run, SwapMagMeshCoroutine(player, run, ++run.SwapRevision),
                     canFinishInline: true);
@@ -724,18 +810,28 @@ namespace Manimal.LoadAmmoAnim.Patches
         private static IEnumerator SwapMagMeshCoroutine(Player player, AnimationRun run, int revision)
         {
             var controller = run.Controller;
-            controller.PlayPutAway();
+            var session = LoadAmmoAnimState.TryGet(player);
+            // a swap starts and ends on the pose of its own loop, so going from one to the other takes both halves
+            bool swap = controller.CanSwap && controller.Unloading == session.Unloading;
+            float half = SwapSpeed(session) * 2f;
+            if (swap) controller.PlaySwap(SwapSpeed(session));
+            else controller.PlayPutAway(half);
             float deadline = Time.unscaledTime + PutAwayMaxWaitSeconds;
             while (Time.unscaledTime < deadline && CanPlay(player, run) && revision == run.SwapRevision
-                   && !controller.IsPutAwayNearlyDone())
+                   && !(swap ? controller.IsSwapOutOfView() : controller.IsPutAwayNearlyDone()))
                 yield return null;
 
             if (!CanPlay(player, run) || revision != run.SwapRevision) yield break;
-            var session = LoadAmmoAnimState.TryGet(player);
             ClearMagVisual(session);
             ApplyMeshSelection(player);
             if (!run.Observed) LoadAmmoAnimEvents.RaiseMagSwapped(player, session.CurrentMagTemplateId);
-            controller.PlayDraw();
+            // the style can change between two magazines
+            if (swap && controller.InSwapStates) controller.SetSpeeds(RoundSpeed(session), SwapSpeed(session));
+            else
+            {
+                controller.SetSpeeds(RoundSpeed(session), half);
+                controller.PlayDraw(half);
+            }
         }
 
         private static IEnumerator AnimLoop(Player player, AnimationRun run)
@@ -751,31 +847,35 @@ namespace Manimal.LoadAmmoAnim.Patches
                 yield return null;
                 if (!CanPlay(player, run)) yield break;
                 controller.KeepInFamily();
+                controller.Pace();
 
-                bool filled = sessionMag != null && sessionMag.Count >= sessionMag.MaxCount;
-                if (!session.IsLoading)
+                bool unloading = controller.Unloading;
+                bool next = IsNextMag(session, sessionMag, unloading);
+                if (unloading && !next && controller.InLoop) session.ReleaseHands();
+
+                bool filled = !unloading && sessionMag != null && sessionMag.Count >= sessionMag.MaxCount;
+                if (session.IsLoading)
                 {
-                    if (claInstalled)
-                    {
-                        if (idleSince < 0f) idleSince = Time.realtimeSinceStartup;
-                        if (Time.realtimeSinceStartup - idleSince < ClaStopTimeoutSeconds) continue;
-                    }
-
-                    var finish = FinishRound(session, controller, filled);
-                    while (CanPlay(player, run) && finish.MoveNext()) yield return null;
-                    if (!CanPlay(player, run)) yield break;
-                    if (session.IsLoading) continue;
-                    EndRun(player, run, true);
-                    yield break;
+                    idleSince = -1f;
+                    if (!filled && !next) continue;
+                }
+                else if (claInstalled && !unloading)
+                {
+                    if (idleSince < 0f) idleSince = Time.realtimeSinceStartup;
+                    if (Time.realtimeSinceStartup - idleSince < ClaStopTimeoutSeconds) continue;
                 }
 
-                idleSince = -1f;
-                if (!filled) continue;
-                var finishFull = FinishRound(session, controller, true);
-                while (CanPlay(player, run) && finishFull.MoveNext()) yield return null;
+                var finish = unloading
+                    ? FinishUnload(session, controller)
+                    : FinishRound(session, controller, filled || next);
+                while (CanPlay(player, run) && finish.MoveNext())
+                {
+                    yield return null;
+                    if (CanPlay(player, run)) controller.Pace();
+                }
                 if (!CanPlay(player, run)) yield break;
 
-                if (session.CurrentMag != null && session.CurrentMag != sessionMag)
+                if (session.IsLoading && IsNextMag(session, sessionMag, unloading))
                 {
                     // Keep the controller across a chained load. Swap while off-screen.
                     var swap = SwapMagMeshCoroutine(player, run, ++run.SwapRevision);
@@ -785,11 +885,21 @@ namespace Manimal.LoadAmmoAnim.Patches
                     continue;
                 }
 
+                // stopped and started again on the same magazine
+                if (session.IsLoading && !filled)
+                {
+                    if (session.Live) session.Live.Closing = false;
+                    continue;
+                }
                 session.Loads = new LoadBatch();
                 EndRun(player, run, true);
                 yield break;
             }
         }
+
+        // the game has moved on from what the hands are holding. a remote player is told with a packet instead
+        private static bool IsNextMag(PlayerSession session, Magazine shown, bool unloading) =>
+            session.CurrentMag != null && (session.CurrentMag != shown || session.Unloading != unloading);
     }
 
     // catches LoadMagazineProcess.Start, so we can grab the mag's per-bullet speed and
@@ -827,7 +937,8 @@ namespace Manimal.LoadAmmoAnim.Patches
             var player = Singleton<GameWorld>.Instance?.MainPlayer;
             if (player == null || player.InventoryController != __instance._inventoryController) return true;
             var session = LoadAmmoAnimState.TryGet(player);
-            if (session == null || !session.IsLoading || session.CurrentMag != __instance._magazine) return true;
+            if (session == null || !session.IsLoading || session.Unloading
+                || session.CurrentMag != __instance._magazine) return true;
 
             // elite mag drills shrinks _cooldown after every round, and this call's wait
             // is built from the current value — keep the anim in step with it.
@@ -837,8 +948,8 @@ namespace Manimal.LoadAmmoAnim.Patches
                 session.LoadOneAmmoSpeed = cooldown;
                 var controller = session.ActiveController;
                 if (session.IsOurAnimation && controller && ReferenceEquals(player.HandsController, controller)
-                    && controller.FirearmsAnimator != null)
-                    controller.FirearmsAnimator.SetAnimationSpeed(1f / cooldown);
+                    && !controller.Unloading)
+                    controller.SetRoundSpeed(1f / cooldown);
             }
 
             if (!session.DrawPhasePending) return true;
@@ -852,6 +963,55 @@ namespace Manimal.LoadAmmoAnim.Patches
                 LoadAmmoAnimDriver.DrawClipSeconds * session.LoadOneAmmoSpeed * 1000f);
 
             __result = Task.Delay(drawMs + normalMs);
+            return false;
+        }
+    }
+
+    // the unloading counterparts. the process takes its rounds out one per wait, off the top.
+    public class UnloadAmmoAnimDetectPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player.PlayerInventoryController.UnloadMagazineProcess),
+                nameof(Player.PlayerInventoryController.UnloadMagazineProcess.Start));
+
+        [PatchPrefix]
+        private static void Prefix(Player.PlayerInventoryController.UnloadMagazineProcess __instance, out Player __state) =>
+            __state = LoadAmmoAnimState.BeginUnload(
+                __instance._inventoryController, __instance._magazine, __instance._loadOneAmmoSpeed);
+
+        [PatchPostfix]
+        private static void Postfix(Player __state, Task<IResult> __result) =>
+            LoadAmmoAnimState.TrackLoadEnd(__state, __result);
+    }
+
+    // method_4 is the wait before each round. the first one ends when the hands get to the round, so the round
+    // and its sound leave with them. the waits after it are the games own, and the loop is kept in step.
+    public class UnloadMagazineDelayPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player.PlayerInventoryController.UnloadMagazineProcess), "method_4");
+
+        [PatchPrefix]
+        public static bool Prefix(Player.PlayerInventoryController.UnloadMagazineProcess __instance, ref Task __result)
+        {
+            var player = Singleton<GameWorld>.Instance?.MainPlayer;
+            if (player == null || player.InventoryController != __instance._inventoryController) return true;
+            var session = LoadAmmoAnimState.TryGet(player);
+            if (session == null || !session.IsLoading || !session.Unloading || !session.IsOurAnimation
+                || session.CurrentMag != __instance._magazine) return true;
+
+            float cooldown = __instance._cooldown;
+            if (cooldown > 0f)
+            {
+                session.LoadOneAmmoSpeed = cooldown;
+                var controller = session.ActiveController;
+                if (controller && controller.Unloading && ReferenceEquals(player.HandsController, controller))
+                    controller.KeepStep(1f / cooldown);
+            }
+
+            if (!session.FirstRoundPending) return true;
+            session.FirstRoundPending = false;
+            __result = session.WaitForHands();
             return false;
         }
     }

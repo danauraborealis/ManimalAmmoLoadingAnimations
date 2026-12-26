@@ -17,6 +17,7 @@
   <ItemGroup>
     <PackageReference Include="WTT-ClientCommonLib" Version="3.0.6" />
     <EmbeddedResource Include="Motion\ExtendedClips.bundle" LogicalName="Manimal.LoadAmmoAnim.ExtendedClips" />
+    <EmbeddedResource Include="Motion\BsgClips.bundle" LogicalName="Manimal.LoadAmmoAnim.BsgClips" />
   </ItemGroup>
 
   <ItemGroup>

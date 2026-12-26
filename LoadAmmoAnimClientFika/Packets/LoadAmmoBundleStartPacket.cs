@@ -10,12 +10,14 @@ namespace Manimal.LoadAmmoAnim.Fika.Packets
         public int NetId;
         public string MagTemplateId;
         public float LoadOneAmmoSpeed;
+        public bool Unloading;
 
         public void Serialize(NetDataWriter writer)
         {
             writer.Put(NetId);
             writer.Put(MagTemplateId ?? string.Empty);
             writer.Put(LoadOneAmmoSpeed);
+            writer.Put(Unloading);
         }
 
         public void Deserialize(NetDataReader reader)
@@ -23,6 +25,7 @@ namespace Manimal.LoadAmmoAnim.Fika.Packets
             NetId = reader.GetInt();
             MagTemplateId = reader.GetString();
             LoadOneAmmoSpeed = reader.GetFloat();
+            Unloading = reader.GetBool();
         }
     }
 }

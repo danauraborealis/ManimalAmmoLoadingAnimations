@@ -26,6 +26,9 @@ namespace Manimal.LoadAmmoAnim
         public Quaternion AnimSeatRot = Quaternion.identity;
         // how far the baked top round travels when its pushed down a slot
         public float ShiftTravel;
+        // which way is across the magazine. zero: worked out from how the rounds lean, which is only good for
+        // small shifts. sets that seat magazines from far off need the real one
+        public Vector3 Lateral;
 
         // the same for every family: the clips are all authored with the prefabs hung on the bones this way
         public static readonly Vector3 MagPos = new Vector3(-0.00016f, 0.08828f, 0.03361f);
@@ -38,8 +41,6 @@ namespace Manimal.LoadAmmoAnim
     // all pulled from the game's pools at runtime instead of meshes baked into the bundle.
     internal sealed class LiveMagVisual : MonoBehaviour
     {
-        private const string LoopStateA = "USE S 0";
-        private const string LoopStateB = "USE S 1";
         // the round in the hand is steered onto this magazine's own top slot inside this range of the seat
         private const float SteerNear = 0.012f;
         private const float SteerFar = 0.035f;
@@ -54,13 +55,14 @@ namespace Manimal.LoadAmmoAnim
         private MagAnimFamily _family;
         private Player _player;
         private Magazine _mag;
-        private Ammo _sourceAmmo;
+        private MagazineRoundStack _rounds;
+        private Ammo _looseAmmo;
+        private int _lastReal;
+        private LoadAmmoBundleController _hands;
         private Animator _animator;
         private Transform _magBone;
         private Transform _bullet1Bone;
         private Transform _bullet3Bone;
-        private string _loopA;
-        private string _loopB;
         private bool _steer;
         private Vector3 _steerPos;
         private Quaternion _steerRot;
@@ -76,6 +78,7 @@ namespace Manimal.LoadAmmoAnim
 
         // slots top first, with the pose each one was authored at
         private AmmoActivenessData[] _slots;
+        private (Ammo Ammo, GameObject Model)[] _slotRounds;
         // slot rest poses in the magazine root's space — on some drums the slots hang off a separate part,
         // so their own local poses are not in one space
         private Vector3[] _slotPos;
@@ -91,6 +94,7 @@ namespace Manimal.LoadAmmoAnim
         private int _baseCount;
         private int _seats;
         private int _shown = -1;
+        private bool _unloading;
         private bool _seatedThisLoop;
         private bool _enteredLoop;
         private bool _loggedClip;
@@ -105,13 +109,19 @@ namespace Manimal.LoadAmmoAnim
         // every round the game has loaded has been shown going in
         public bool CaughtUp => _mag == null || _baseCount + _seats >= _mag.Count;
 
+        // unloading, the game has taken a round that the hands still have to
+        public bool Behind => _unloading && _mag != null && _shown > _mag.Count;
+
+        // the magazine is about to be put away: no round leaves it any more unless the game took one
+        public bool Closing { get; set; }
+
         // the loop is at its first pose, which is also the put-away clip's
         public bool AtLoopStart { get; private set; } = true;
 
         public static LiveMagVisual TryAttach(
-            GameObject prefabRoot, Player player, Magazine mag, Ammo sourceAmmo, Animator animator, MagAnimFamily family)
+            GameObject prefabRoot, Player player, Magazine mag, MagazineRoundStack rounds, LoadAmmoBundleController hands)
         {
-            if (!prefabRoot || mag == null || !animator || !Singleton<ObjectsFactory>.Instantiated) return null;
+            if (!prefabRoot || mag == null || rounds == null || !hands || !hands.BundleAnimator || !Singleton<ObjectsFactory>.Instantiated) return null;
 
             Transform magBone = null, bullet1 = null, bullet3 = null;
             foreach (var t in prefabRoot.GetComponentsInChildren<Transform>(true))
@@ -125,16 +135,16 @@ namespace Manimal.LoadAmmoAnim
             var live = prefabRoot.AddComponent<LiveMagVisual>();
             try
             {
-                live._family = family;
+                live._family = hands.Family;
+                live._hands = hands;
+                live._unloading = rounds.Unloading;
                 live._player = player;
                 live._mag = mag;
-                live._sourceAmmo = sourceAmmo;
-                live._animator = animator;
+                live._rounds = rounds;
+                live._animator = hands.BundleAnimator;
                 live._magBone = magBone;
                 live._bullet1Bone = bullet1;
                 live._bullet3Bone = bullet3;
-                live._loopA = LoopStateA + family.StateSuffix;
-                live._loopB = LoopStateB + family.StateSuffix;
                 live.Spawn(prefabRoot, player, magBone);
                 return live;
             }
@@ -179,6 +189,8 @@ namespace Manimal.LoadAmmoAnim
                 _slots = (AmmoActivenessData[])_spring._cartridgesTransforms.Clone();
                 Array.Sort(_slots, (a, b) => a.Id.CompareTo(b.Id));
                 ApplySwap(prefabRoot);
+                _spring.ReturnVisualPartsToPool();
+                _slotRounds = new (Ammo, GameObject)[_slots.Length];
                 _slotPos = new Vector3[_slots.Length];
                 _slotRot = new Quaternion[_slots.Length];
                 _slotLocalPos = new Vector3[_slots.Length];
@@ -205,9 +217,9 @@ namespace Manimal.LoadAmmoAnim
                 // which side of the stack the top round is on stays the round's business, so the body
                 // keeps centred in the fist.
                 var axis = _family.SeatRot * Vector3.forward;
-                var lateral = Vector3.zero;
+                var lateral = _family.Lateral;
                 var below = _slots.Length > 2 ? _slots[2].Transform : (_slots.Length > 1 ? _slots[1].Transform : null);
-                if (below)
+                if (below && lateral == Vector3.zero)
                 {
                     var run = magBone.InverseTransformPoint(below.position) - seatPos;
                     run -= axis * Vector3.Dot(run, axis);
@@ -239,20 +251,10 @@ namespace Manimal.LoadAmmoAnim
                 _spring = null;
             }
 
-            if (_sourceAmmo != null)
-            {
-                _looseRound = factory.CreateItem(_sourceAmmo, false);
-                if (_looseRound)
-                {
-                    var apo = _looseRound.GetComponent<AmmoPoolObject>();
-                    if (apo) apo.SetUsed(false);
-                    // hangs off the magazine bone and is posed from the round bone every frame, so it can be steered
-                    var lt = _looseRound.transform;
-                    lt.SetParent(magBone, false);
-                    lt.localScale = Vector3.one;
-                    PoseLooseRound();
-                }
-            }
+            _lastReal = _mag.Count;
+            _rounds.Sync(_lastReal);
+            _baseCount = Mathf.Min(_rounds.InitialCount, _lastReal);
+            if (!_unloading) SetLooseRound(_rounds.Next(_baseCount));
 
             foreach (var r in prefabRoot.GetComponentsInChildren<MeshRenderer>(true))
             {
@@ -261,8 +263,27 @@ namespace Manimal.LoadAmmoAnim
                 _hiddenBaked.Add(r);
             }
 
-            _baseCount = _mag.Count;
-            Refill(_mag.Count);
+            Refill(_baseCount);
+        }
+
+        private void SetLooseRound(Ammo ammo)
+        {
+            if (ReferenceEquals(ammo, _looseAmmo)) return;
+            if (_looseRound && ammo != null && _looseAmmo.TemplateId == ammo.TemplateId)
+            {
+                _looseAmmo = ammo;
+                return;
+            }
+            Return(_looseRound);
+            _looseAmmo = ammo;
+            _looseRound = ammo == null ? null : Singleton<ObjectsFactory>.Instance.CreateItem(ammo, false);
+            if (!_looseRound) return;
+            var apo = _looseRound.GetComponent<AmmoPoolObject>();
+            if (apo) apo.SetUsed(false);
+            var lt = _looseRound.transform;
+            lt.SetParent(_magBone, false);
+            lt.localScale = Vector3.one;
+            PoseLooseRound();
         }
 
         private void LateUpdate()
@@ -270,7 +291,7 @@ namespace Manimal.LoadAmmoAnim
             if (_cleaned || !_magObject || !_animator || _mag == null) return;
 
             var info = _animator.GetCurrentAnimatorStateInfo(LoadAmmoBundleController.HandsLayer);
-            bool inLoop = info.IsName(_loopA) || info.IsName(_loopB);
+            bool inLoop = _hands && _hands.IsLoop(info);
             float t = info.normalizedTime % 1f;
 
             // the two loop states hand over to each other every round
@@ -279,17 +300,18 @@ namespace Manimal.LoadAmmoAnim
             _lastTime = t;
 
             bool looseVisible = _bullet3Bone.localScale.x > 0.99f;
-            if (inLoop && !_seatedThisLoop && _looseWasVisible && !looseVisible && t > 0.5f)
+            int real = _mag.Count;
+            _rounds.Sync(real);
+            if (!_unloading && inLoop && !_seatedThisLoop && _looseWasVisible && !looseVisible && t > 0.5f)
             {
                 // the clip hides the round in the fingers on the frame it is home
+                _rounds.Seat(_baseCount + _seats, _looseAmmo);
                 _seats++;
                 _seatedThisLoop = true;
                 if (Plugin.TraceHandoff.Value) LogHandoff(t);
             }
-            _looseWasVisible = looseVisible;
             AtLoopStart = !inLoop || (!_seatedThisLoop && t < 0.1f);
 
-            int real = _mag.Count;
             int anim = _baseCount + _seats;
             if (Math.Abs(anim - real) > 1)
             {
@@ -301,8 +323,14 @@ namespace Manimal.LoadAmmoAnim
             // the game counts the first round in while the hands are still coming up: until the first loop
             // the magazine shows what it held when it was drawn
             int want = Mathf.Clamp(inLoop ? anim : (_enteredLoop ? real : _baseCount), 0, _mag.MaxCount);
-            if (want != _shown) Refill(want);
+            if (_unloading) want = TakeRound(inLoop, looseVisible && !_looseWasVisible, real, t);
+            if (want != _shown || real != _lastReal) Refill(want);
+            _lastReal = real;
 
+            // A source switch applies to the next pickup, never to a round
+            // already between the fingers and the feed lips.
+            if (!_unloading && looseVisible && !_looseWasVisible) SetLooseRound(_rounds.Next(want));
+            _looseWasVisible = looseVisible;
             if (_looseRound)
             {
                 // shown even when the mag is full: a hand pinching nothing reads as a missing round
@@ -321,10 +349,29 @@ namespace Manimal.LoadAmmoAnim
             float phi = 0f;
             // nothing between the hand-off and the next round showing up: the frame the round is hidden on
             // is blended with the one before, and would dip the stack for a frame
-            if (inLoop && looseVisible && _haveBullet1Rest)
+            if (inLoop && looseVisible && _haveBullet1Rest && (!_unloading || _looseRound))
                 phi = Mathf.Clamp((_bullet1Bone.localPosition - _bullet1Rest).magnitude / _family.ShiftTravel, 0f, 3f);
             _phi = phi;
             ShiftSlots(phi);
+        }
+
+        // unloading, the top round becomes the one in the fingers at the start of a loop. the game takes it at
+        // about the same moment, a few frames either way. how many rounds are left to show
+        private int TakeRound(bool inLoop, bool leaves, int real, float t)
+        {
+            // rounds that went while the hands were off changing magazines are just gone
+            int left = Mathf.Min(_shown, real + 1);
+            if (inLoop && leaves)
+            {
+                bool any = left > 0 && (Closing ? left > real : left >= real);
+                SetLooseRound(any ? _rounds.At(left, 0) : null);
+                if (any) left--;
+                if (any && Plugin.TraceHandoff.Value)
+                    Plugin.LogSource?.LogInfo(
+                        $"[LoadAmmoAnim] round out {_family.Key} mag={_mag.TemplateId} t={t:F2} left={left} real={real}");
+            }
+            if (left < real - 1 || (!inLoop && _enteredLoop)) left = real;
+            return left;
         }
 
         // how far the round in the hand was from the slot round that takes over from it, in the slot round's
@@ -458,38 +505,59 @@ namespace Manimal.LoadAmmoAnim
             rot = _slotRot[i];
         }
 
-        // same fill the game does on spawn, for a count of our choosing. rounds past the real count are
-        // the ones on their way in, drawn as the ammo being loaded.
+        private void ReleaseSlot(int i)
+        {
+            var model = _slotRounds[i].Model;
+            _slotRounds[i] = default;
+            if (!model) return;
+            var pooled = model.GetComponent<AmmoPoolObject>();
+            if (pooled) _spring._ammoPoolObjects.Remove(pooled);
+            Return(model);
+        }
+
+        // Move the existing models down with their cartridges. Only the new top
+        // round enters the visible stack on a normal hand-off.
         private void Refill(int count)
         {
+            int added = count - _shown;
             _shown = count;
             if (_spring == null || _slots == null) return;
 
-            _spring.ReturnVisualPartsToPool();
+            if (added > 0)
+            {
+                int shift = Mathf.Min(added, _slots.Length);
+                int keep = _slots.Length - shift;
+                for (int i = keep; i < _slots.Length; i++) ReleaseSlot(i);
+                Array.Copy(_slotRounds, 0, _slotRounds, shift, keep);
+                Array.Clear(_slotRounds, 0, shift);
+            }
             var factory = Singleton<ObjectsFactory>.Instance;
-            int real = _mag.Count;
             for (int i = 0; i < _slots.Length; i++)
             {
                 var slot = _slots[i];
-                if (slot.Id > count)
+                var ammo = slot.Id <= count ? _rounds.At(count, i) : null;
+                if (ammo == null)
                 {
+                    ReleaseSlot(i);
                     slot.SetActive(false);
                     continue;
                 }
                 slot.SetActive(true);
 
-                int position = count - 1 - i;
-                Ammo ammo = null;
-                if (position >= 0 && position < real) ammo = _mag.GetBulletAtPosition(position);
-                if (ammo == null) ammo = _sourceAmmo;
-                if (ammo == null) continue;
-
-                var go = factory.CreateItem(ammo, false);
-                if (!go) continue;
-                var apo = go.GetComponent<AmmoPoolObject>();
-                // on the game's own list, so its pool return takes them back
-                _spring._ammoPoolObjects.Add(apo);
-                if (apo) apo.SetUsed(false);
+                var go = _slotRounds[i].Model;
+                if (!go || _slotRounds[i].Ammo.TemplateId != ammo.TemplateId)
+                {
+                    ReleaseSlot(i);
+                    go = factory.CreateItem(ammo, false);
+                    if (!go) continue;
+                    var apo = go.GetComponent<AmmoPoolObject>();
+                    if (apo)
+                    {
+                        apo.SetUsed(false);
+                        _spring._ammoPoolObjects.Add(apo);
+                    }
+                    _slotRounds[i] = (ammo, go);
+                }
                 var gt = go.transform;
                 gt.SetParent(slot.Transform, false);
                 gt.localPosition = Vector3.zero;

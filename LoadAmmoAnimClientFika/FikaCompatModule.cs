@@ -49,6 +49,15 @@ namespace Manimal.LoadAmmoAnim.Fika
                 _log.LogWarning($"[LoadAmmoAnim.Fika] fast load will not animate: {ex.Message}");
             }
 
+            try
+            {
+                new FikaFastUnloadPatch().Enable();
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"[LoadAmmoAnim.Fika] fast unload will not animate: {ex.Message}");
+            }
+
             // subscribe to driver events for the local-player session lifecycle.
             // every event filters on IsYourPlayer so we only ever broadcast for the
             // local player. observed-player session changes are driven by inbound
@@ -98,6 +107,25 @@ namespace Manimal.LoadAmmoAnim.Fika
                 FastLoadPostfix(__state, __result);
         }
 
+        // same for its fast unload.
+        private sealed class FikaFastUnloadPatch : ModulePatch
+        {
+            protected override MethodBase GetTargetMethod() =>
+                AccessTools.Method(
+                    AccessTools.Inner(typeof(BaseInventoryController), "CustomAmmoUnloader"),
+                    "Start");
+
+            [PatchPrefix]
+            private static void Prefix(
+                InventoryController ____inventoryController, Magazine ____magazine,
+                float ____baseUnloadSpeed, out Player __state) =>
+                __state = LoadAmmoAnimState.BeginUnload(____inventoryController, ____magazine, ____baseUnloadSpeed);
+
+            [PatchPostfix]
+            private static void Postfix(Player __state, Task<IResult> __result) =>
+                LoadAmmoAnimState.TrackLoadEnd(__state, __result);
+        }
+
         // ---- send side ----
 
         private static void Broadcast<T>(ref T packet) where T : INetSerializable
@@ -128,7 +156,8 @@ namespace Manimal.LoadAmmoAnim.Fika
             {
                 NetId = fp.NetId,
                 MagTemplateId = magTpl ?? string.Empty,
-                LoadOneAmmoSpeed = speed
+                LoadOneAmmoSpeed = speed,
+                Unloading = LoadAmmoAnimState.Get(player).Unloading
             };
             Broadcast(ref pkt);
         }
@@ -151,10 +180,13 @@ namespace Manimal.LoadAmmoAnim.Fika
             var fp = AsLocalFikaPlayer(player);
             if (fp == null) return;
 
+            var session = LoadAmmoAnimState.Get(player);
             var pkt = new LoadAmmoBundleSwapMeshPacket
             {
                 NetId = fp.NetId,
-                NewMagTemplateId = magTpl ?? string.Empty
+                NewMagTemplateId = magTpl ?? string.Empty,
+                LoadOneAmmoSpeed = session.LoadOneAmmoSpeed,
+                Unloading = session.Unloading
             };
             Broadcast(ref pkt);
         }
@@ -207,7 +239,7 @@ namespace Manimal.LoadAmmoAnim.Fika
                     _log?.LogDebug($"[LoadAmmoAnim.Fika] Start: no player for NetId {pkt.NetId} (likely not joined yet).");
                     return;
                 }
-                LoadAmmoAnimDriver.StartBundleAnim(player, pkt.MagTemplateId, pkt.LoadOneAmmoSpeed);
+                LoadAmmoAnimDriver.StartBundleAnim(player, pkt.MagTemplateId, pkt.LoadOneAmmoSpeed, pkt.Unloading);
             }
             catch (Exception ex)
             {
@@ -245,7 +277,7 @@ namespace Manimal.LoadAmmoAnim.Fika
                     _log?.LogDebug($"[LoadAmmoAnim.Fika] SwapMesh: no player for NetId {pkt.NetId}.");
                     return;
                 }
-                LoadAmmoAnimDriver.SwapMagMesh(player, pkt.NewMagTemplateId);
+                LoadAmmoAnimDriver.SwapMagMesh(player, pkt.NewMagTemplateId, pkt.LoadOneAmmoSpeed, pkt.Unloading);
             }
             catch (Exception ex)
             {
